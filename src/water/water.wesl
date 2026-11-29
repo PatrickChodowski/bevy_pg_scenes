@@ -279,15 +279,16 @@ fn hash_noise(p: vec2<f32>) -> f32 {
     let d = hash_cell(c + vec2(1, 1));
     return mix(mix(a, b, u.x), mix(cc, d, u.x), u.y);
 }
+/// The sea's colours ("Fjord moss", 2026-11-29): a dark green-grey, blue-grey far out.
 /// Open sea water is darker; crests let more light through (lighter, greener), troughs are darker.
 /// Kept close to DEEP_COLOR, so open sea is the same water, just rougher.
-const OPEN_SEA_COLOR: vec3<f32> = vec3<f32>(0.0, 0.025, 0.1);
-const CREST_COLOR: vec3<f32> = vec3<f32>(0.02, 0.075, 0.17);
+const OPEN_SEA_COLOR: vec3<f32> = vec3<f32>(0.0052, 0.0116, 0.0185);
+const CREST_COLOR: vec3<f32> = vec3<f32>(0.0273, 0.0545, 0.0802);
 /// How far (voronoi cells per unit of normal tilt) the waves bend the highlights at sea.
 const HIGHLIGHT_WARP: f32 = 2.5;
 /// Sky reflected by the wave faces tilted away from the camera (a stylised fresnel: there's no
 /// environment map for the PBR reflections to show).
-const SKY_COLOR: vec3<f32> = vec3<f32>(0.42, 0.52, 0.62);
+const SKY_COLOR: vec3<f32> = vec3<f32>(0.40, 0.45, 0.50);
 const SKY_REFLECTION: f32 = 0.4;
 /// Direction the wave faces are shaded from (towards the sun, roughly).
 const SEA_LIGHT: vec3<f32> = vec3<f32>(-0.45, 0.8, -0.4);
@@ -503,10 +504,10 @@ const X_SPEED: f32 = 0.3;
 /// Wave cells per world unit.
 const WAVE_FREQUENCY: f32 = 0.15;
 
-const DEEP_COLOR: vec3<f32> = vec3<f32>(0.0, 0.03, 0.12);
-const SHALLOW_COLOR: vec3<f32> = vec3<f32>(0.03, 0.17, 0.22);
-const HIGHLIGHT_COLOR: vec3<f32> = vec3<f32>(0.62, 0.7, 0.8);
-const FOAM_COLOR: vec3<f32> = vec3<f32>(0.75, 0.82, 0.86);
+const DEEP_COLOR: vec3<f32> = vec3<f32>(0.0070, 0.0168, 0.0252);
+const SHALLOW_COLOR: vec3<f32> = vec3<f32>(0.0284, 0.0685, 0.0704);
+const HIGHLIGHT_COLOR: vec3<f32> = vec3<f32>(0.58, 0.63, 0.66);
+const FOAM_COLOR: vec3<f32> = vec3<f32>(0.72, 0.76, 0.77);
 /// Thickness (world units along the view ray) at which water is fully deep-coloured / opaque.
 const DEEP_THICKNESS: f32 = 3.0;
 const SHALLOW_ALPHA: f32 = 0.6;
