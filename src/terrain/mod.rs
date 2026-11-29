@@ -91,7 +91,17 @@ pub struct TerrainParams {
     pub random_rotation: [Vec4; 2],
     /// Large-scale world-space brightness variation (0..1).
     pub macro_variation: [Vec4; 2],
+    /// Regions (TerrainRegionConfig): their anchor points (world x, z, region index, 1 = used),
+    pub region_points: [Vec4; MAX_REGION_POINTS],
+    /// each region's tint of each layer (region * 8 + layer: RGB multipliers),
+    pub region_tints: [Vec4; MAX_REGIONS * TERRAIN_LAYERS],
+    /// and (anchor points used, blend distance, -, -).
+    pub region_info: Vec4,
 }
+
+/// At most so many regions, and anchor points over them all.
+pub const MAX_REGIONS: usize = 8;
+pub const MAX_REGION_POINTS: usize = 32;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct TerrainLayersExtension {
@@ -233,7 +243,29 @@ fn default_normal_strength() -> f32 { 1.0 }
 #[derive(Serialize, Deserialize, Clone, Debug, Asset, TypePath)]
 pub struct TerrainLayersConfig {
     pub layers: Vec<TerrainLayerConfig>,
+    /// Regions that tint the layers where they are (e.g. paler grass in the south), blended
+    /// into each other over `region_blend` world units. None: the layers as they are everywhere.
+    #[serde(default)]
+    pub regions: Vec<TerrainRegionConfig>,
+    #[serde(default = "default_region_blend")]
+    pub region_blend: f32,
 }
+
+/// A region: where it is (anchor points, world x and z: the ground nearest them is the region's)
+/// and how it tints the layers (by name: RGB multipliers; a layer not named keeps its colour).
+///
+/// ```json
+/// "regions": [ { "name": "Denmark", "at": [[5274, 4793], [4833, 4822]], "tints": { "Grass": [1.12, 1.1, 0.92] } } ]
+/// ```
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TerrainRegionConfig {
+    pub name: String,
+    pub at: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub tints: std::collections::HashMap<String, [f32; 3]>,
+}
+
+fn default_region_blend() -> f32 { 250.0 }
 
 impl Default for TerrainLayersConfig {
     fn default() -> Self {
@@ -259,6 +291,8 @@ impl Default for TerrainLayersConfig {
         road.macro_variation = 0.08;
         road.hardness = Some(0.85);
         Self {
+            regions: Vec::new(),
+            region_blend: default_region_blend(),
             layers: vec![
                 layer("Grass", [0.30, 0.45, 0.18], 0.95, 6.0, 0.35, 0.25, NoisePattern::Smooth),
                 layer("Dirt", [0.42, 0.31, 0.20], 0.95, 5.0, 0.30, 0.45, NoisePattern::Speckled),
@@ -317,7 +351,34 @@ impl TerrainLayersConfig {
             anti_tiling: v(|l| if l.anti_tiling { 1.0 } else { 0.0 }),
             random_rotation: v(|l| if l.random_rotation { 1.0 } else { 0.0 }),
             macro_variation: v(|l| l.macro_variation.clamp(0.0, 1.0)),
+            region_points: self.region_points(),
+            region_tints: self.region_tints(),
+            region_info: Vec4::new(self.region_points().iter().filter(|p| p.w > 0.0).count() as f32, self.region_blend.max(1.0), 0.0, 0.0),
         }
+    }
+
+    /// The regions' anchor points (x, z, region, used), the first MAX_REGIONS regions'.
+    fn region_points(&self) -> [Vec4; MAX_REGION_POINTS] {
+        let mut out = [Vec4::ZERO; MAX_REGION_POINTS];
+        let points = self.regions.iter().take(MAX_REGIONS).enumerate().flat_map(|(r, region)| region.at.iter().map(move |p| Vec4::new(p[0], p[1], r as f32, 1.0)));
+        for (slot, p) in out.iter_mut().zip(points) {
+            *slot = p;
+        }
+        out
+    }
+
+    /// Each region's tint of each layer (1 where it names none).
+    fn region_tints(&self) -> [Vec4; MAX_REGIONS * TERRAIN_LAYERS] {
+        let mut out = [Vec4::ONE; MAX_REGIONS * TERRAIN_LAYERS];
+        for (r, region) in self.regions.iter().take(MAX_REGIONS).enumerate() {
+            for i in 0..TERRAIN_LAYERS {
+                let name = self.layer(i).name;
+                if let Some(t) = region.tints.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(name.trim())).map(|(_, t)| t) {
+                    out[r * TERRAIN_LAYERS + i] = Vec4::new(t[0], t[1], t[2], 1.0);
+                }
+            }
+        }
+        out
     }
 }
 

@@ -22,7 +22,7 @@ pub mod prelude {
     pub use crate::water::depth::{Wakes, WakeHitter, render_to_depth};
     pub use crate::terrain::{
         TerrainMaterialPlugin, TerrainMaterial, TerrainLayersExtension, TerrainLayers, TerrainLayersConfig,
-        TerrainLayerConfig, TerrainParams, TERRAIN_LAYERS, SPLAT_TEXTURES, terrain_material, terrain_base_material,
+        TerrainLayerConfig, TerrainRegionConfig, TerrainParams, TERRAIN_LAYERS, MAX_REGIONS, MAX_REGION_POINTS, SPLAT_TEXTURES, terrain_material, terrain_base_material,
         new_splat_image, splat_sampler, splat_loader_settings, rgba8_pixels, NoisePattern,
     };
     pub use crate::terrain::heightmap::{

@@ -34,9 +34,56 @@ struct TerrainParams {
     anti_tiling: array<vec4<f32>, 2>,
     random_rotation: array<vec4<f32>, 2>,
     macro_variation: array<vec4<f32>, 2>,
+    // Regions: anchor points (x, z, region, used), tints (region * 8 + layer), (points, blend).
+    region_points: array<vec4<f32>, 32>,
+    region_tints: array<vec4<f32>, 64>,
+    region_info: vec4<f32>,
 }
 
 const LAYERS: i32 = 8;
+const REGIONS: i32 = 8;
+
+/// How much each region is here: by the nearest anchor point of each, softly (a gaussian over
+/// the blend distance, relative to the nearest of all, so there's always a region).
+fn region_weights(xz: vec2<f32>) -> array<f32, 8> {
+    var w = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let count = i32(params.region_info.x);
+    if count == 0 {
+        return w;
+    }
+    var nearest = 1e30;
+    for (var p = 0; p < count; p++) {
+        let d = xz - params.region_points[p].xy;
+        nearest = min(nearest, dot(d, d));
+    }
+    let blend = params.region_info.y;
+    for (var p = 0; p < count; p++) {
+        let d = xz - params.region_points[p].xy;
+        let r = i32(params.region_points[p].z);
+        // (Each region counts by its own nearest anchor.)
+        w[r] = max(w[r], exp(-(dot(d, d) - nearest) / (2.0 * blend * blend)));
+    }
+    return w;
+}
+
+/// Layer `i`'s tint here, from the region weights.
+fn region_tint(weights: array<f32, 8>, i: i32) -> vec3<f32> {
+    // (A local copy: it's indexed by a variable.)
+    var w = weights;
+    var sum = 0.0;
+    var tint = vec3(0.0);
+    for (var r = 0; r < REGIONS; r++) {
+        if w[r] <= 0.0 {
+            continue;
+        }
+        tint += params.region_tints[r * LAYERS + i].rgb * w[r];
+        sum += w[r];
+    }
+    if sum <= 0.0 {
+        return vec3(1.0);
+    }
+    return tint / sum;
+}
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> params: TerrainParams;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var splat_texture: texture_2d<f32>;
@@ -211,6 +258,9 @@ fn fragment(
     let world_ddx = dpdx(world_xz);
     let world_ddy = dpdy(world_xz);
 
+    // Where we are: how much of each region.
+    let regions = region_weights(world_xz);
+
     // Slow brightness variation over tens of metres.
     let macro_noise = value_noise(world_xz * 0.03) * 0.65 + value_noise(world_xz * 0.11 + 517.0) * 0.35;
 
@@ -257,7 +307,7 @@ fn fragment(
         // Rescaled to the painted share, so the unpainted remainder keeps its weight.
         let k = blend[i] / max(blend_sum, 1e-5) * painted;
         let brightness = 1.0 + layer_param(params.macro_variation, i) * (macro_noise * 2.0 - 1.0);
-        albedo += samples[i].albedo * brightness * k;
+        albedo += samples[i].albedo * brightness * region_tint(regions, i) * k;
         normal_ts += samples[i].normal * k;
         roughness += layer_param(params.roughness, i) * k;
     }
