@@ -82,17 +82,61 @@ fn navmesh_path(map: &str, kind: PGNavmeshType) -> String {
     format!("game_map/{map}/navmesh/{map}_{}.nav.json", navmesh_kind_name(kind))
 }
 
+/// Water navmeshes (boats) are loaded this much further out (world units from the focus to a
+/// map's edge) than the streamed chunks: they're small (a few hundred polygons a map, ~40 KB),
+/// and boats far off need them to sail on to where they're going (out of sight) rather than
+/// stopping at the edge of the land's navmeshes. Terrain navmeshes (big) stay with the chunks.
+pub const WATER_NAVMESH_REACH: f32 = 1300.0;
+/// A map's water navmesh stays until it's this much further off than the reach (a map on the
+/// edge doesn't load and unload as the focus wavers about it).
+const WATER_NAVMESH_KEEP: f32 = 400.0;
+
 fn sync_navmeshes(
     mut commands: Commands,
     desired: Res<DesiredChunks>,
     mut loaded: ResMut<LoadedNavmeshes>,
     ass: Res<AssetServer>,
     maps: Res<MapsData>,
+    focus: Query<(&GlobalTransform, Option<&Transform>, Has<ChildOf>), With<StreamingFocus>>,
 ) {
     let active: HashSet<String> = desired.0.iter().map(|id| id.map.clone()).collect();
+    // The maps whose water is wanted too: within WATER_NAVMESH_REACH of the focus (to load), or
+    // WATER_NAVMESH_KEEP more (to keep). Where the focus is: its own Transform when it has no
+    // parent (a focus just spawned, e.g. a scenario's held one, has no GlobalTransform yet: it
+    // would read as the world's origin, and every water navmesh round it would go).
+    let mut wet: HashSet<String> = active.clone();
+    let mut keep: HashSet<String> = active.clone();
+    if let Ok((global, local, parented)) = focus.single() {
+        let at = match (local, parented) {
+            (Some(t), false) => t.translation.xz(),
+            _ => global.translation().xz(),
+        };
+        for (name, meta) in maps.data.iter() {
+            let centre = Vec2::new(meta.origin[0], meta.origin[2]);
+            let half = Vec2::new(meta.chunks_count_x as f32 * meta.chunk_width, meta.chunks_count_y as f32 * meta.chunk_height) / 2.0;
+            let outside = ((at - centre).abs() - half).max(Vec2::ZERO).length();
+            if outside <= WATER_NAVMESH_REACH {
+                wet.insert(name.clone());
+            }
+            if outside <= WATER_NAVMESH_REACH + WATER_NAVMESH_KEEP {
+                keep.insert(name.clone());
+            }
+        }
+    } else {
+        // (No one focus: keep what's loaded.)
+        keep.extend(loaded.0.keys().map(|(m, _)| m.clone()));
+    }
+    let wanted = |map: &str, kind: PGNavmeshType| match kind {
+        PGNavmeshType::Terrain => active.contains(map),
+        PGNavmeshType::Water => wet.contains(map),
+    };
+    let kept = |map: &str, kind: PGNavmeshType| match kind {
+        PGNavmeshType::Terrain => active.contains(map),
+        PGNavmeshType::Water => keep.contains(map),
+    };
 
-    loaded.0.retain(|(map, _), entity| {
-        if active.contains(map) {
+    loaded.0.retain(|(map, kind), entity| {
+        if kept(map, *kind) {
             true
         } else {
             commands.entity(*entity).despawn();
@@ -100,12 +144,16 @@ fn sync_navmeshes(
         }
     });
 
-    for map in active {
+    for map in wet.iter() {
+        let map = map.clone();
         // Only the navmeshes the map lists (requesting a missing file logs an asset error);
         // older metas don't list them, so try every kind.
         let listed = maps.data.get(&map).and_then(|m| m.navmeshes.clone());
         for kind in NAVMESH_KINDS {
             if listed.as_ref().is_some_and(|l| !l.iter().any(|k| k == navmesh_kind_name(kind))) {
+                continue;
+            }
+            if !wanted(&map, kind) {
                 continue;
             }
             let key = (map.clone(), kind);
