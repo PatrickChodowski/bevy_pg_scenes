@@ -11,7 +11,7 @@ use crate::types::{MapsData, MapChunk, MapMeta};
 use bevy::{asset::LoadState, time::common_conditions::on_timer};
 use bevy::asset::{io::Reader, AssetLoader, LoadContext};
 use crate::prelude::SceneData;
-use crate::types::StreamingFocus;
+use crate::types::{PreloadFocus, StreamingFocus};
 use bevy_pg_nav::prelude::{PGNavmesh, PGNavmeshType};
 use crate::terrain::{TerrainLayers, TerrainMaterial, new_splat_image, splat_loader_settings, terrain_material};
 use crate::terrain::heightmap::{chunk_mesh, decode_colors, decode_heights};
@@ -308,12 +308,15 @@ fn distance_to_rect(point: Vec2, min: Vec2, size: Vec2) -> f32 {
 
 fn locate_chunks(
     focus: Single<&GlobalTransform, With<StreamingFocus>>,
+    preload: Query<&GlobalTransform, (With<PreloadFocus>, Without<StreamingFocus>)>,
     maps: Res<MapsData>,
     settings: Res<ChunkStreaming>,
     loaded: Res<LoadedChunks>,
     mut desired: ResMut<DesiredChunks>,
 ) {
-    let pos = focus.translation().xz();
+    let points: Vec<Vec2> = std::iter::once(focus.translation().xz())
+        .chain(preload.iter().map(|t| t.translation().xz()))
+        .collect();
     let mut next: HashSet<ChunkId> = HashSet::new();
 
     for (map_name, meta) in &maps.data {
@@ -322,7 +325,8 @@ fn locate_chunks(
 
         for chunk in &meta.chunks {
             let id = ChunkId { map: map_name.clone(), chunk: chunk.name.clone() };
-            let distance = distance_to_rect(pos, origin + chunk_min_xz(chunk, size), size);
+            let min = origin + chunk_min_xz(chunk, size);
+            let distance = points.iter().map(|&p| distance_to_rect(p, min, size)).fold(f32::INFINITY, f32::min);
 
             // Hysteresis: loaded chunks use the larger radius.
             let limit = if loaded.0.contains_key(&id) {

@@ -22,6 +22,12 @@ impl LoadSaveResources {
 #[derive(Component, Default, Clone)]
 pub struct StreamingFocus;
 
+/// Extra points the terrain chunks also stream around (with the same radius as the
+/// StreamingFocus), e.g. to load ground ahead of a teleport. Only chunks and their terrain
+/// navmeshes: the water and the sea follow the StreamingFocus alone. Any number of them.
+#[derive(Component, Default, Clone)]
+pub struct PreloadFocus;
+
 
 #[derive(Serialize, Deserialize, Clone, Debug, bevy::asset::Asset, bevy::reflect::TypePath)]
 pub struct MapChunk {
