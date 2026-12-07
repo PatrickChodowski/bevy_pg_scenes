@@ -163,13 +163,14 @@ fn ripple_cells(p: vec2<f32>) -> f32 {
 /// Rain on the water (Sea::rain): rings spreading from the drops. The water is cut into world
 /// cells; now and then a drop lands at a random spot in a cell (more often the harder it rains)
 /// and a ring spreads from it and fades. Two offset layers so the grid doesn't show. The rings
-/// drift a little with the wind and are stretched a little along it. Returns the tilt of the
+/// are stretched a little along the wind; they stay where they fell. (They drifted by wind * time:
+/// with time since the start large, the wind turning a little slid them all across the sea, and
+/// they stopped as it settled.) Returns the tilt of the
 /// surface's slope (x, z) and how bright the ring crests are.
 const RAIN_CELL: f32 = 1.6;        // world units
 const RAIN_RATE: f32 = 0.9;        // drop cycles per cell per second
 const RAIN_RING_MAX: f32 = 0.42;   // ring radius when it's gone (cells)
 const RAIN_RING_WIDTH: f32 = 0.08; // (cells)
-const RAIN_DRIFT: f32 = 0.6;       // world units per second in a full wind
 const RAIN_STRETCH: f32 = 0.25;    // along the wind, in a full wind
 const RAIN_TILT: f32 = 0.3;
 const RAIN_DENSITY: f32 = 0.5;     // share of the cells with a drop each cycle in a downpour
@@ -180,7 +181,7 @@ fn rain_ripples(xz: vec2<f32>, t: f32) -> vec3<f32> {
     var glint = 0.0;
     for (var layer = 0u; layer < 2u; layer++) {
         let lf = f32(layer);
-        let p = (xz - wind * t * RAIN_DRIFT) / RAIN_CELL + vec2(lf * 0.37, lf * 0.71);
+        let p = xz / RAIN_CELL + vec2(lf * 0.37, lf * 0.71);
         let base = floor(p);
         let key = base + vec2(lf * 31.0, lf * 17.0);
         let cycles = t * RAIN_RATE + random2(key).x;

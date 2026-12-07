@@ -8,7 +8,7 @@
 //! nothing new for it.
 //!
 //! [`Rain`] is how hard it rains (the game sets it): the water shows rings from the drops,
-//! drifting a little with the wind (water/mod.rs `follow_wind`, water.wesl `rain_ripples`).
+//! stretched a little along the wind (water/mod.rs `follow_wind`, water.wesl `rain_ripples`).
 
 use bevy::prelude::*;
 use rand::RngExt;

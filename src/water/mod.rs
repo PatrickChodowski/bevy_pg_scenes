@@ -261,7 +261,7 @@ pub struct SeaUniform {
     pub focus: Vec4,
     /// The river textures' world rect: min x, min z, 1 / width, 1 / depth; z = 0: no rivers.
     pub rivers: Vec4,
-    /// Rain (`weather::Rain`): intensity 0..1, and the wind that drifts the rings (x, z: where
+    /// Rain (`weather::Rain`): intensity 0..1, and the wind that stretches the rings (x, z: where
     /// it blows to, times its strength), -. Set by `follow_wind`.
     pub rain: Vec4,
     /// Sea ice (`SeaIce`, set by `apply_ice`): the cold gradient: direction (x, z) it gets colder
@@ -405,7 +405,7 @@ fn follow_wind(
         None => {}
     }
 
-    // Rain rings, drifting with the wind (not its gusts: the rings would jerk about).
+    // Rain rings, stretched along the wind (not its gusts: the rings would jerk about).
     let intensity = rain.map_or(0.0, |r| r.intensity.clamp(0.0, 1.0));
     let push = wind.towards() * wind.strength.min(1.5);
     sea.rain = Vec4::new(intensity, push.x, push.y, 0.0);
