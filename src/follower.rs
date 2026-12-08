@@ -191,14 +191,15 @@ fn sync_navmeshes(
 fn attach_navmeshes(
     mut commands: Commands,
     ass: Res<AssetServer>,
-    navmeshes: Res<Assets<PGNavmesh>>,
+    mut navmeshes: ResMut<Assets<PGNavmesh>>,
     offsets: Res<crate::types::MapOffsets>,
     pending: Query<(Entity, &MapNavmesh, &NavmeshPending)>,
 ) {
     for (entity, map, pending) in &pending {
-        if let Some(navmesh) = navmeshes.get(&pending.handle) {
+        // Taken out of the assets rather than cloned (~20,000 polygons: ms on the main thread);
+        // each map's navmesh has one entity.
+        if let Some(mut navmesh) = navmeshes.remove(&pending.handle) {
             info!("{:?} navmesh for '{}' loaded", pending.kind, map.0);
-            let mut navmesh = navmesh.clone();
             // Moved with its map (MapOffsets).
             if let Some(offset) = offsets.0.get(&map.0).filter(|o| **o != Vec3::ZERO) {
                 navmesh.translate(*offset);
