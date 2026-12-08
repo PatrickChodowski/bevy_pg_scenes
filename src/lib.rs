@@ -12,7 +12,7 @@ pub mod load_assets;
 
 pub mod prelude {
     pub use crate::types::{SceneData, SceneObjectData, Static, AssetSource, AssetSourceType, AssignComponents, PGSerializedMesh, 
-        Markee, Marker, Spawnee, Spawner, MapMeta, MapsData, MapChunk, GameMap, GameMapEntry, StreamingFocus, PreloadFocus,
+        Markee, Marker, Spawnee, Spawner, MapMeta, MapsData, MapChunk, GameMap, GameMapEntry, StreamingFocus, PreloadFocus, MapOffsets,
         MARKER_LOCATION, MARKER_ENTRYPORT, MARKER_EXITPORT, MARKER_NAME, MARKER_CITY, MARKER_TIER, MARKER_SOURCE,
         MARKER_NPC, MARKER_FIRE, MARKER_NPC_ID, MARKER_ROLE, MARKER_TITLE, MARKER_BEHAVIOUR, MARKER_IDLE, MARKER_YAW,
         marker_id, marker_radius,
@@ -26,7 +26,7 @@ pub mod prelude {
         new_splat_image, splat_sampler, splat_loader_settings, rgba8_pixels, NoisePattern,
     };
     pub use crate::terrain::heightmap::{
-        MapHeightmap, grid_normal, encode_heights, decode_heights, decode_colors, chunk_mesh,
+        MapHeightmap, grid_normal, encode_heights, decode_heights, decode_colors, chunk_mesh, chunk_mesh_lod,
     };
     pub use crate::water::{WaterPlugin, WaveUpdate, WaterData, WaterMaterial, WaterMaterialExtension, nice_water, simple_water, water_plane, SeaUniform, SeaIce, WaterSplashes};
     pub use crate::water::open_sea::{OpenSeaField, WATER_LEVEL};

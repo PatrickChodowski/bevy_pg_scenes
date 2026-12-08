@@ -74,6 +74,13 @@ pub struct MapsData {
     pub data: HashMap<String, MapMeta>
 }
 
+/// Moves maps as they load: a map's offset (world units) is added to its MapMeta::origin
+/// (so its terrain, water and objects) and to its navmeshes' points. Set it before the map
+/// goes in the GameMap. E.g. to keep a far-off part of the world near the origin, where 32-bit
+/// floats are precise. Maps without an entry stay where they are.
+#[derive(Resource, Default)]
+pub struct MapOffsets(pub HashMap<String, Vec3>);
+
 // Contains Scene names with positions
 // GameMap holds information in what position what map/scene should load
 //

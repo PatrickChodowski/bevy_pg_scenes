@@ -4,7 +4,7 @@ use bevy_pg_core::prelude::{GameState, GameStateTransition,AABB};
 
 use crate::prelude::WaterData;
 use crate::follower::{PGSceneFollowerPlugin};
-use crate::types::{GameMap, MapMeta, SceneData, MapsData};
+use crate::types::{GameMap, MapMeta, MapOffsets, SceneData, MapsData};
 use crate::events::{LoadMap, LoadScene};
 use crate::spawning::spawn_from_map;
 use crate::water::WaterPlugin;
@@ -19,6 +19,7 @@ impl Plugin for PGScenesPlugin {
         .add_message::<LoadMap>()
         .add_message::<LoadScene>()
         .insert_resource(MapSettings{render_tiles: 3})
+        .init_resource::<MapOffsets>()
         .add_plugins(
             (
                 PGSceneFollowerPlugin, 
@@ -33,14 +34,10 @@ impl Plugin for PGScenesPlugin {
         .add_systems(Update, 
                 (
                     update_map_aabbs
-                ).run_if(resource_added::<GameMap>)
+                ).run_if(resource_changed::<GameMap>)
         )
-        .add_systems(
-            Update,
-            collect_map_data.run_if(
-                resource_exists::<GameMap>.and_then(not(resource_exists::<MapsData>)),
-            ),
-        )
+        // Keeps MapsData to the GameMap's maps (also when the GameMap changes later).
+        .add_systems(Update, collect_map_data.run_if(resource_exists::<GameMap>))
 
         .add_systems(OnEnter(GameStateTransition::UnloadScene),   transition_unload_scene)
         .add_systems(OnEnter(GameStateTransition::LoadSceneData), transition_load_scene_data)
@@ -254,7 +251,8 @@ fn transition_load_scene_data(
 fn update_map_aabbs(
      mut game_map: ResMut<GameMap>
 ){  
-    for entry in game_map.data.iter_mut(){
+    // (Not a change of the map list: the AABBs follow from it.)
+    for entry in game_map.bypass_change_detection().data.iter_mut(){
         let dims = Vec2::splat(entry.tiles_size);
         entry.aabb = AABB::from_loc_dims(entry.loc.xz(), dims);
     }

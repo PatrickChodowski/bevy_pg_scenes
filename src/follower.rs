@@ -14,7 +14,7 @@ use crate::prelude::SceneData;
 use crate::types::{PreloadFocus, StreamingFocus};
 use bevy_pg_nav::prelude::{PGNavmesh, PGNavmeshType};
 use crate::terrain::{TerrainLayers, TerrainMaterial, new_splat_image, splat_loader_settings, terrain_material};
-use crate::terrain::heightmap::{chunk_mesh, decode_colors, decode_heights};
+use crate::terrain::heightmap::{chunk_mesh_lod, decode_colors, decode_heights};
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageLoaderSettings;
 
@@ -28,7 +28,7 @@ impl Plugin for PGSceneFollowerPlugin {
         .init_resource::<LoadedNavmeshes>()
         .init_resource::<DesiredChunks>()
         .init_resource::<LoadedChunks>()
-        .insert_resource(ChunkStreaming { load_radius: 60.0, unload_radius: 80.0 })
+        .insert_resource(ChunkStreaming::default())
         .init_resource::<ChunkMaterials>()
         .add_systems(
             Update,
@@ -36,7 +36,7 @@ impl Plugin for PGSceneFollowerPlugin {
                 (
                     locate_chunks.run_if(on_timer(Duration::from_millis(250))),
                     sync_navmeshes,
-                    redraw_chunks.run_if(resource_changed::<DesiredChunks>),
+                    redraw_chunks,
                 )
                     .chain(),
                 spawn_chunk_objects,
@@ -97,15 +97,29 @@ fn sync_navmeshes(
     mut loaded: ResMut<LoadedNavmeshes>,
     ass: Res<AssetServer>,
     maps: Res<MapsData>,
+    settings: Res<ChunkStreaming>,
     focus: Query<(&GlobalTransform, Option<&Transform>, Has<ChildOf>), With<StreamingFocus>>,
 ) {
-    let active: HashSet<String> = desired.0.iter().map(|id| id.map.clone()).collect();
+    let with_chunks: HashSet<String> = desired.0.keys().map(|id| id.map.clone()).collect();
+    // Terrain navmeshes only near the focus (ChunkStreaming::navmesh_radius; the water ones are
+    // as ever, below).
+    let mut active = with_chunks.clone();
+    if let (Some(radius), Ok((global, ..))) = (settings.navmesh_radius, focus.single()) {
+        let at = global.translation().xz();
+        active.retain(|map| {
+            maps.data.get(map).is_some_and(|meta| {
+                let centre = Vec2::new(meta.origin[0], meta.origin[2]);
+                let half = Vec2::new(meta.chunks_count_x as f32 * meta.chunk_width, meta.chunks_count_y as f32 * meta.chunk_height) / 2.0;
+                ((at - centre).abs() - half).max(Vec2::ZERO).length() <= radius
+            })
+        });
+    }
     // The maps whose water is wanted too: within WATER_NAVMESH_REACH of the focus (to load), or
     // WATER_NAVMESH_KEEP more (to keep). Where the focus is: its own Transform when it has no
     // parent (a focus just spawned, e.g. a scenario's held one, has no GlobalTransform yet: it
     // would read as the world's origin, and every water navmesh round it would go).
-    let mut wet: HashSet<String> = active.clone();
-    let mut keep: HashSet<String> = active.clone();
+    let mut wet: HashSet<String> = with_chunks.clone();
+    let mut keep: HashSet<String> = with_chunks;
     if let Ok((global, local, parented)) = focus.single() {
         let at = match (local, parented) {
             (Some(t), false) => t.translation.xz(),
@@ -178,15 +192,21 @@ fn attach_navmeshes(
     mut commands: Commands,
     ass: Res<AssetServer>,
     navmeshes: Res<Assets<PGNavmesh>>,
+    offsets: Res<crate::types::MapOffsets>,
     pending: Query<(Entity, &MapNavmesh, &NavmeshPending)>,
 ) {
     for (entity, map, pending) in &pending {
         if let Some(navmesh) = navmeshes.get(&pending.handle) {
             info!("{:?} navmesh for '{}' loaded", pending.kind, map.0);
+            let mut navmesh = navmesh.clone();
+            // Moved with its map (MapOffsets).
+            if let Some(offset) = offsets.0.get(&map.0).filter(|o| **o != Vec3::ZERO) {
+                navmesh.translate(*offset);
+            }
             // Inserting PGNavmesh makes bevy_pg_nav tag it NavmeshTerrain / NavmeshWater.
             commands
                 .entity(entity)
-                .insert(navmesh.clone())
+                .insert(navmesh)
                 .remove::<NavmeshPending>();
         } else if matches!(ass.load_state(&pending.handle), LoadState::Failed(_)) {
             match pending.kind {
@@ -207,6 +227,38 @@ pub struct ChunkStreaming {
     /// A loaded chunk is only dropped beyond this. Keep it larger than load_radius so
     /// walking along a border doesn't spawn and despawn the same chunk repeatedly.
     pub unload_radius: f32,
+    /// Chunks farther than this from every focus are far chunks (ChunkLod::Far): coarse terrain,
+    /// a plain water surface over their sea, and no scene file (no objects): much cheaper, for
+    /// seeing far (e.g. a camera high up). None: every chunk in full.
+    pub detail_radius: Option<f32>,
+    /// Terrain navmeshes only for maps within this distance of the StreamingFocus (their edge).
+    /// None: every map with chunks loaded. Water navmeshes don't change: every map with chunks
+    /// loaded and every map within WATER_NAVMESH_REACH (boats' long routes).
+    pub navmesh_radius: Option<f32>,
+    /// At most this many chunks spawned a frame, the nearest first (the rest the next frames),
+    /// so a big change of view doesn't stall one frame.
+    pub spawn_budget: usize,
+}
+
+impl Default for ChunkStreaming {
+    fn default() -> Self {
+        Self { load_radius: 60.0, unload_radius: 80.0, detail_radius: None, navmesh_radius: None, spawn_budget: usize::MAX }
+    }
+}
+
+/// How much of a chunk is loaded (ChunkStreaming::detail_radius).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum ChunkLod {
+    /// Terrain, objects and water as exported.
+    #[default]
+    Full,
+    /// Coarse terrain (a quarter of the quads a side) and a plain water surface; no objects.
+    Far,
+}
+
+/// Terrain quads a side of a far chunk, for this many of a full one.
+fn far_quads(quads: u32) -> u32 {
+    (quads / 4).max(1)
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -215,12 +267,13 @@ pub struct ChunkId {
     pub chunk: String,
 }
 
+/// The chunks wanted: their detail and their distance to the nearest focus.
 #[derive(Resource, Default)]
-pub struct DesiredChunks(HashSet<ChunkId>);
+pub struct DesiredChunks(HashMap<ChunkId, (ChunkLod, f32)>);
 
-/// Chunks that exist right now: id -> root entity.
+/// Chunks that exist right now: id -> root entity and detail.
 #[derive(Resource, Default)]
-pub struct LoadedChunks(HashMap<ChunkId, Entity>);
+pub struct LoadedChunks(HashMap<ChunkId, (Entity, ChunkLod)>);
 
 #[derive(Component)]
 pub struct Chunk(pub ChunkId);
@@ -317,11 +370,17 @@ fn locate_chunks(
     let points: Vec<Vec2> = std::iter::once(focus.translation().xz())
         .chain(preload.iter().map(|t| t.translation().xz()))
         .collect();
-    let mut next: HashSet<ChunkId> = HashSet::new();
+    let mut next: HashMap<ChunkId, (ChunkLod, f32)> = HashMap::new();
 
+    let reach = settings.load_radius.max(settings.unload_radius);
     for (map_name, meta) in &maps.data {
         let size = Vec2::new(meta.chunk_width, meta.chunk_height);
         let origin = Vec2::new(meta.origin[0], meta.origin[2]);
+        // A map far from every focus: none of its chunks (quick, for worlds of many maps).
+        let half = Vec2::new(meta.chunks_count_x as f32 * meta.chunk_width, meta.chunks_count_y as f32 * meta.chunk_height) / 2.0;
+        if points.iter().all(|&p| distance_to_rect(p, origin - half, half * 2.0) > reach) {
+            continue;
+        }
 
         for chunk in &meta.chunks {
             let id = ChunkId { map: map_name.clone(), chunk: chunk.name.clone() };
@@ -329,20 +388,28 @@ fn locate_chunks(
             let distance = points.iter().map(|&p| distance_to_rect(p, min, size)).fold(f32::INFINITY, f32::min);
 
             // Hysteresis: loaded chunks use the larger radius.
-            let limit = if loaded.0.contains_key(&id) {
+            let now = loaded.0.get(&id).map(|(_, lod)| *lod);
+            let limit = if now.is_some() {
                 settings.unload_radius
             } else {
                 settings.load_radius
             };
 
             if distance <= limit {
-                next.insert(id);
+                // Full within the detail radius (a full one stays full a little farther).
+                let lod = match settings.detail_radius {
+                    Some(r) if distance > r * if now == Some(ChunkLod::Full) { 1.15 } else { 1.0 } => ChunkLod::Far,
+                    _ => ChunkLod::Full,
+                };
+                next.insert(id, (lod, distance));
             }
         }
     }
 
-    // Only write on change, so resource_changed::<DesiredChunks> is meaningful.
-    if desired.0 != next {
+    // Only write on change (the distances move with the focus; what's wanted doesn't).
+    let same = desired.0.len() == next.len()
+        && next.iter().all(|(id, (lod, _))| desired.0.get(id).is_some_and(|(l, _)| l == lod));
+    if !same {
         desired.0 = next;
     }
 }
@@ -354,16 +421,22 @@ fn redraw_chunks(
     desired: Res<DesiredChunks>,
     mut loaded: ResMut<LoadedChunks>,
     maps: Res<MapsData>,
+    settings: Res<ChunkStreaming>,
     ass: Res<AssetServer>,
     layers: Res<TerrainLayers>,
     mut cache: ResMut<ChunkMaterials>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
+    // Chunks wanted but not spawned yet (over the spawn budget): run again next frame.
+    mut behind: Local<bool>,
 ) {
-    // Despawn chunks that are no longer wanted. Despawn is recursive and drops the handles,
-    // so the mesh and scene assets unload with them.
-    loaded.0.retain(|id, entity| {
-        if desired.0.contains(id) {
+    if !desired.is_changed() && !*behind {
+        return;
+    }
+    // Despawn chunks that are no longer wanted, or wanted in another detail. Despawn is
+    // recursive and drops the handles, so the mesh and scene assets unload with them.
+    loaded.0.retain(|id, (entity, lod)| {
+        if desired.0.get(id).is_some_and(|(l, _)| l == lod) {
             true
         } else {
             commands.entity(*entity).despawn();
@@ -371,17 +444,20 @@ fn redraw_chunks(
         }
     });
 
-    // Spawn chunks that are wanted but missing.
-    for id in &desired.0 {
-        if loaded.0.contains_key(id) {
-            continue;
-        }
+    // Spawn chunks that are wanted but missing, the nearest first, up to the budget.
+    let mut missing: Vec<(&ChunkId, ChunkLod, f32)> =
+        desired.0.iter().filter(|(id, _)| !loaded.0.contains_key(*id)).map(|(id, (lod, d))| (id, *lod, *d)).collect();
+    if missing.len() > settings.spawn_budget {
+        missing.sort_by(|a, b| a.2.total_cmp(&b.2));
+    }
+    *behind = missing.len() > settings.spawn_budget;
+    for (id, lod, _) in missing.into_iter().take(settings.spawn_budget) {
         let Some(meta) = maps.data.get(&id.map) else { continue };
         let Some(chunk) = meta.chunks.iter().find(|c| c.name == id.chunk) else { continue };
 
         let material = map_material(meta, &mut cache, &ass, &layers, &mut images, &mut materials);
-        let root = spawn_chunk(&mut commands, &ass, material, meta, chunk, id);
-        loaded.0.insert(id.clone(), root);
+        let root = spawn_chunk(&mut commands, &ass, material, meta, chunk, id, lod);
+        loaded.0.insert(id.clone(), (root, lod));
     }
 }
 
@@ -392,22 +468,26 @@ fn spawn_chunk(
     meta: &MapMeta,
     chunk: &MapChunk,
     id: &ChunkId,
+    lod: ChunkLod,
 ) -> Entity {
     // ASSUMPTION: chunk files live next to the meta file: game_map/{map}/{file}.
     let base = format!("game_map/{}", meta.name);
-    let scene: Handle<SceneData> = ass.load(format!("{base}/scenes/{}", chunk.scene_file));
 
     // The root sits at the map's origin; the terrain and objects are placed relative to it
     // (chunk.location and the scene's saved_loc are plane-local).
     let mut root = commands.spawn((
         Name::new(format!("Chunk {}", chunk.name)),
         Chunk(id.clone()),
-        ChunkPending(scene),
         Transform::from_translation(Vec3::from(meta.origin)),
         // Hidden until its objects (the water) are in: the terrain is usually ready first, and
-        // for a few frames the sea floor would show as dry sand.
+        // for a few frames the sea floor would show as dry sand. (A far chunk: until its terrain
+        // and plain water are, build_heightmap_chunks.)
         Visibility::Hidden,
     ));
+    if lod == ChunkLod::Full {
+        let scene: Handle<SceneData> = ass.load(format!("{base}/scenes/{}", chunk.scene_file));
+        root.insert(ChunkPending(scene));
+    }
     let terrain = (ChunkTerrain, MeshMaterial3d(material), Transform::from_translation(Vec3::from(chunk.location)));
     match &meta.heightmap {
         // The mesh is built from the map's heightmap once it's loaded (build_heightmap_chunks).
@@ -419,9 +499,17 @@ fn spawn_chunk(
             };
             let heights = ass.load_builder().with_settings(cpu_only).load(format!("{base}/terrain/{}", hm.file));
             let colors = hm.colors_file.as_ref().map(|f| ass.load_builder().with_settings(cpu_only).load(format!("{base}/terrain/{f}")));
+            let root_id = root.id();
             root.with_child((
                 terrain,
-                ChunkHeightmapPending { map: meta.name.clone(), heights, colors, x: chunk.local_x_index, z: chunk.local_y_index },
+                ChunkHeightmapPending {
+                    map: meta.name.clone(),
+                    heights,
+                    colors,
+                    x: chunk.local_x_index,
+                    z: chunk.local_y_index,
+                    far: (lod == ChunkLod::Far).then_some(root_id),
+                },
             ));
         }
         None => {
@@ -442,7 +530,14 @@ struct ChunkHeightmapPending {
     colors: Option<Handle<Image>>,
     x: u32,
     z: u32,
+    /// A far chunk (ChunkLod::Far): its root, shown once the coarse terrain (and a plain water
+    /// surface over its sea) is built.
+    far: Option<Entity>,
 }
+
+/// A map's heightmap (and colours) decoded once for all its chunks (decoding is the costly part).
+#[derive(Default)]
+struct DecodedMaps(HashMap<String, (AssetId<Image>, std::sync::Arc<Vec<f32>>, Option<std::sync::Arc<Vec<[f32; 4]>>>)>);
 
 fn build_heightmap_chunks(
     mut commands: Commands,
@@ -450,8 +545,18 @@ fn build_heightmap_chunks(
     maps: Res<MapsData>,
     images: Res<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    water_data: Option<Res<crate::water::WaterData>>,
     pending: Query<(Entity, &ChunkHeightmapPending, &Transform)>,
+    mut decoded: Local<DecodedMaps>,
+    mut far_water: Local<Option<Handle<Mesh>>>,
 ) {
+    if pending.is_empty() {
+        // Nothing to build: let the decoded copies go.
+        if !decoded.0.is_empty() {
+            decoded.0.clear();
+        }
+        return;
+    }
     for (entity, pending, transform) in &pending {
         let Some(hm) = maps.data.get(&pending.map).and_then(|m| m.heightmap.as_ref()) else {
             commands.entity(entity).remove::<ChunkHeightmapPending>();
@@ -464,23 +569,68 @@ fn build_heightmap_chunks(
             continue;
         }
         let Some(image) = images.get(&pending.heights) else { continue }; // still loading
-        let colors = match &pending.colors {
-            Some(handle) if failed(handle) => None, // fall back to white
-            Some(handle) => match images.get(handle) {
-                Some(image) => decode_colors(image, hm),
-                None => continue, // still loading
-            },
-            None => None,
-        };
-        let Some(heights) = decode_heights(image, hm) else {
-            warn!("Heightmap of map '{}' has an unexpected format or size", pending.map);
-            commands.entity(entity).remove::<ChunkHeightmapPending>();
-            continue;
-        };
+        let fresh = decoded.0.get(&pending.map).is_none_or(|(id, ..)| *id != pending.heights.id());
+        if fresh {
+            let colors = match &pending.colors {
+                Some(handle) if failed(handle) => None, // fall back to white
+                Some(handle) => match images.get(handle) {
+                    Some(image) => decode_colors(image, hm).map(std::sync::Arc::new),
+                    None => continue, // still loading
+                },
+                None => None,
+            };
+            let Some(heights) = decode_heights(image, hm) else {
+                warn!("Heightmap of map '{}' has an unexpected format or size", pending.map);
+                commands.entity(entity).remove::<ChunkHeightmapPending>();
+                continue;
+            };
+            decoded.0.insert(pending.map.clone(), (pending.heights.id(), std::sync::Arc::new(heights), colors));
+        }
+        let (_, heights, colors) = &decoded.0[&pending.map];
         // Vertices relative to the chunk terrain's own position (its `location`).
-        let mesh = chunk_mesh(hm, &heights, colors.as_deref(), pending.x, pending.z, transform.translation);
+        let step = if pending.far.is_some() { (hm.chunk_quads.max(1) / far_quads(hm.chunk_quads)).max(1) } else { 1 };
+        let mesh = chunk_mesh_lod(hm, heights, colors.as_deref().map(|c| c.as_slice()), pending.x, pending.z, transform.translation, step);
+        if let Some(root) = pending.far {
+            // A plain water surface over the far chunk's sea (the full chunk's comes from its scene).
+            let (lo, hi, below) = mesh_extent(&mesh);
+            if below < crate::water::open_sea::WATER_LEVEL - transform.translation.y {
+                let quad = far_water.get_or_insert_with(|| meshes.add(Plane3d::default().mesh().size(1.0, 1.0).build())).clone();
+                let size = hi - lo;
+                let mut water = commands.spawn((
+                    ChunkObject,
+                    Name::new("water (far)"),
+                    WaterChunk { dims: size, ..default() },
+                    Mesh3d(quad),
+                    NotShadowCaster,
+                    Transform::from_translation(Vec3::new(
+                        transform.translation.x + (lo.x + hi.x) / 2.0,
+                        crate::water::open_sea::WATER_LEVEL,
+                        transform.translation.z + (lo.y + hi.y) / 2.0,
+                    ))
+                    .with_scale(Vec3::new(size.x, 1.0, size.y)),
+                    ChildOf(root),
+                ));
+                if let Some(data) = &water_data {
+                    water.insert(MeshMaterial3d(data.material.clone()));
+                }
+            }
+            commands.entity(root).insert(Visibility::Inherited);
+        }
         commands.entity(entity).insert(Mesh3d(meshes.add(mesh))).remove::<ChunkHeightmapPending>();
     }
+}
+
+/// A mesh's XZ extent (min, max) and its lowest Y.
+fn mesh_extent(mesh: &Mesh) -> (Vec2, Vec2, f32) {
+    let (mut lo, mut hi, mut below) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN), f32::MAX);
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+        for p in positions {
+            lo = lo.min(Vec2::new(p[0], p[2]));
+            hi = hi.max(Vec2::new(p[0], p[2]));
+            below = below.min(p[1]);
+        }
+    }
+    (lo, hi, below)
 }
 
 // ───────────────────────── objects ─────────────────────────

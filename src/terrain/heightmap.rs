@@ -113,7 +113,15 @@ pub fn decode_colors(image: &Image, hm: &MapHeightmap) -> Option<Vec<[f32; 4]>> 
 /// The mesh of chunk (cx, cz), with vertices relative to `center` (the chunk's `location`).
 /// UVs span the whole plane (0..1), like the editor's plane, so one splat covers every chunk.
 pub fn chunk_mesh(hm: &MapHeightmap, heights: &[f32], colors: Option<&[[f32; 4]]>, cx: u32, cz: u32, center: Vec3) -> Mesh {
-    let quads = hm.chunk_quads.max(1);
+    chunk_mesh_lod(hm, heights, colors, cx, cz, center, 1)
+}
+
+/// As chunk_mesh, with a vertex every `step` heightmap samples (a coarser mesh over the same
+/// chunk; its edge vertices are still on the full mesh's, so neighbours meet).
+pub fn chunk_mesh_lod(hm: &MapHeightmap, heights: &[f32], colors: Option<&[[f32; 4]]>, cx: u32, cz: u32, center: Vec3, step: u32) -> Mesh {
+    let full = hm.chunk_quads.max(1);
+    let step = step.clamp(1, full);
+    let quads = full / step;
     let side = quads + 1;
     let (stride, apron, spacing) = (hm.stride(), hm.apron as usize, hm.spacing());
     let last = (hm.samples.max(2) - 1) as f32;
@@ -126,7 +134,7 @@ pub fn chunk_mesh(hm: &MapHeightmap, heights: &[f32], colors: Option<&[[f32; 4]]
 
     for z in 0..side {
         for x in 0..side {
-            let (i, j) = ((cx * quads + x).min(hm.samples - 1), (cz * quads + z).min(hm.samples - 1));
+            let (i, j) = ((cx * full + x * step).min(hm.samples - 1), (cz * full + z * step).min(hm.samples - 1));
             let (px, pz) = (i as usize + apron, j as usize + apron);
             let xz = hm.local_xz(i, j);
             positions.push((Vec3::new(xz.x, heights[pz * stride + px], xz.y) - center).to_array());
