@@ -716,6 +716,11 @@ fn spawn_chunk_objects(
                                     Name::new("water"),
                                     Mesh3d(water_mesh.clone()),
                                     NotShadowCaster,
+                                    // The waves lift and push the surface out of the flat plane's
+                                    // bounds: culled by those, a chunk just off the screen's edge
+                                    // left a gap where its waves should have been (the sea floor
+                                    // showing at the bottom of the screen in a gale).
+                                    bevy::camera::visibility::NoFrustumCulling,
                                 ));
                                 match &water_data {
                                     Some(data) => { entity.insert(MeshMaterial3d(data.material.clone())); }

@@ -37,7 +37,8 @@ impl Plugin for WaterPlugin {
         .add_plugins(rivers::RiverWaterPlugin)
         .add_systems(PostUpdate, update_water_chunk_data)
         .init_resource::<SeaIce>()
-        .add_systems(Update, (follow_wind, apply_ice, track_streaming_focus))
+        .init_resource::<SeaDrift>()
+        .add_systems(Update, (follow_wind, apply_ice, track_streaming_focus, apply_drift))
         .add_systems(Startup, setup_water_material)
         // After transforms are final, and before the asset events are flushed: a material change made
         // after that flush only reaches the renderer next frame, so the hull foam lagged the boat.
@@ -137,6 +138,8 @@ pub fn nice_water(
         @base_water_scene(loc, dims)
         MeshMaterial3d<WaterMaterial>(water_material)
         Mesh3d(asset_value(water_plane(*dims)))
+        // (The waves move the surface out of the plane's bounds: see follower's water chunks.)
+        bevy::camera::visibility::NoFrustumCulling
     }
 }
 
@@ -269,7 +272,40 @@ pub struct SeaUniform {
     pub ice: Vec4,
     /// How frozen it is now (`SeaIce::amount`), -, -, -.
     pub ice_state: Vec4,
+    /// A cold place of its own (`SeaIce::patch`): x, z, radius, cold (0: none).
+    pub ice_patch: Vec4,
+    /// How far the sea has flowed by ([`SeaDrift`]): x, z (world units), -, -. The waves and
+    /// their look are drawn as at `xz + drift` (the land, depth and ice where they are).
+    pub drift: Vec4,
 }
+
+/// The sea flowing past: drawn as seen from a ship sailing at `velocity` (world units/s, x and z)
+/// that stays where it is (a fight on a deck that mustn't move under it: the game's boarding
+/// deck). The waves, their highlights and foam go by astern, and wakes are as through the water
+/// (a hull standing still leaves one). Zero: the sea as it is. (What it's flowed by stays: the
+/// sea doesn't jump back.)
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Reflect)]
+pub struct SeaDrift {
+    pub velocity: Vec2,
+}
+
+/// The sea flows on by SeaDrift's velocity (the material only touched while it does).
+fn apply_drift(drift: Res<SeaDrift>, time: Res<Time>, water: Option<Res<WaterData>>, mut materials: ResMut<Assets<WaterMaterial>>) {
+    if drift.velocity == Vec2::ZERO {
+        return;
+    }
+    let Some(water) = water else { return };
+    let Some(mut material) = materials.get_mut(&water.material) else { return };
+    let d = &mut material.extension.sea.drift;
+    // (Kept within a big wave's length many times over: the waves repeat no sooner, but f32
+    // loses the small steps far from zero.)
+    d.x = (d.x + drift.velocity.x * time.delta_secs()) % DRIFT_WRAP;
+    d.y = (d.y + drift.velocity.y * time.delta_secs()) % DRIFT_WRAP;
+}
+
+/// SeaUniform::drift wraps round at this (world units). (The waves don't repeat at it: a jump in
+/// them once in a long while, at the speeds it's for every half hour or so.)
+const DRIFT_WRAP: f32 = 8192.0;
 
 /// Sea ice: the game sets how far into a winter it is (`amount`: 0 none .. ~1 its height, more
 /// in a harsh one) and where it's cold. Water freezes where it's cold enough for the amount,
@@ -283,11 +319,21 @@ pub struct SeaIce {
     /// Along `cold_dir` (world units): where the cold starts (0) and how far on it's full (1).
     pub cold_start: f32,
     pub cold_span: f32,
+    /// A place colder than the gradient says (x, z, radius, cold 0..1; cold 0: none): full cold
+    /// out to `PATCH_FULL` of the radius, fading to the radius. Its cold holds by the land only
+    /// (fading over `PATCH_SHORE` units from it), so its ice follows the coasts and closes the
+    /// sounds, and the open water out past them stays open. Where both, the colder counts.
+    pub patch: Vec4,
 }
+
+/// A `SeaIce::patch` is at its full cold out to this share of its radius,
+pub const PATCH_FULL: f32 = 0.7;
+/// and between these distances from land (world units) its cold fades away.
+pub const PATCH_SHORE: (f32, f32) = (18.0, 40.0);
 
 impl Default for SeaIce {
     fn default() -> Self {
-        Self { amount: 0.0, cold_dir: Vec2::X, cold_start: 0.0, cold_span: 1.0 }
+        Self { amount: 0.0, cold_dir: Vec2::X, cold_start: 0.0, cold_span: 1.0, patch: Vec4::ZERO }
     }
 }
 
@@ -300,6 +346,7 @@ fn apply_ice(ice: Res<SeaIce>, water: Option<Res<WaterData>>, mut materials: Res
     let Some(mut material) = materials.get_mut(&water.material) else { return };
     material.extension.sea.ice = Vec4::new(ice.cold_dir.x, ice.cold_dir.y, ice.cold_start, ice.cold_span.max(1e-3));
     material.extension.sea.ice_state = Vec4::new(ice.amount.max(0.0), 0.0, 0.0, 0.0);
+    material.extension.sea.ice_patch = Vec4::new(ice.patch.x, ice.patch.y, ice.patch.z.max(1e-3), ice.patch.w.max(0.0));
     *applied = Some(*ice);
 }
 
@@ -318,6 +365,8 @@ impl Default for SeaUniform {
             rain: Vec4::ZERO,
             ice: Vec4::new(1.0, 0.0, 0.0, 1.0),
             ice_state: Vec4::ZERO,
+            ice_patch: Vec4::new(0.0, 0.0, 1.0, 0.0),
+            drift: Vec4::ZERO,
         }
     }
 }
@@ -540,9 +589,19 @@ fn update_wakes(
     time: Res<Time>,
     mut history: Local<WakeHistory>,
     mut splashes: ResMut<WaterSplashes>,
+    drift: Option<Res<SeaDrift>>,
 ) {
     let Some(water) = water else { return };
     let dt = time.delta_secs().max(1e-4);
+    // (The sea flowing past, SeaDrift: the trails go with it, and a hull's speed is through it.)
+    let flow = drift.map_or(Vec2::ZERO, |d| d.velocity);
+    if flow != Vec2::ZERO {
+        for state in history.0.values_mut() {
+            for p in state.trail.iter_mut() {
+                p.pos -= flow * time.delta_secs();
+            }
+        }
+    }
     let now = time.elapsed_secs();
     let eye = cameras.iter().next().map(|c| c.translation()).unwrap_or(Vec3::ZERO);
 
@@ -572,7 +631,7 @@ fn update_wakes(
             }
         }
         let state = history.0.entry(entity).or_insert_with(|| WakeState { pos, dir: long_axis, ..default() });
-        let velocity = (pos - state.pos).xz() / dt;
+        let velocity = (pos - state.pos).xz() / dt + flow;
         let raw_speed = velocity.length();
         // Smoothed (~0.5 s), so frame jitter doesn't make the wake flicker.
         state.speed += (raw_speed - state.speed) * (dt * 2.0).min(1.0);

@@ -130,8 +130,12 @@ impl Sea<'_> {
         if amount <= 0.001 || self.uniform.enabled < 0.5 {
             return 0.0;
         }
-        let cold = ((xz.dot(Vec2::new(u.x, u.y)) - u.z) / u.w).clamp(0.0, 1.0);
-        let exposure = smoothstep(ICE_SHELTER.0, ICE_SHELTER.1, self.field.distance(xz)) * smoothstep(ICE_SHALLOW.0, ICE_SHALLOW.1, self.field.depth(xz));
+        let gradient = ((xz.dot(Vec2::new(u.x, u.y)) - u.z) / u.w).clamp(0.0, 1.0);
+        let p = self.uniform.ice_patch;
+        let shore = self.field.distance(xz);
+        let patch = p.w * (1.0 - smoothstep(p.z * super::PATCH_FULL, p.z, xz.distance(Vec2::new(p.x, p.y)))) * (1.0 - smoothstep(super::PATCH_SHORE.0, super::PATCH_SHORE.1, shore));
+        let cold = gradient.max(patch);
+        let exposure = smoothstep(ICE_SHELTER.0, ICE_SHELTER.1, shore) * smoothstep(ICE_SHALLOW.0, ICE_SHALLOW.1, self.field.depth(xz));
         let ragged = (hash_noise(xz * ICE_RAGGED_SCALE) - 0.5) * ICE_RAGGED;
         let freeze = cold * amount - ICE_EXPOSURE * exposure + ragged;
         smoothstep(ICE_FROM, ICE_FROM + ICE_EDGE, freeze)
@@ -158,6 +162,9 @@ impl Sea<'_> {
         }
         let t = time * WAVE_TIME;
         let mut offset = Vec3::ZERO;
+        // (As drawn: the waves as at xz + the sea's drift, SeaDrift; land and depth where they are.)
+        let at = xz;
+        let xz = xz + Vec2::new(self.uniform.drift.x, self.uniform.drift.y);
         for swell in [self.uniform.swell_a, self.uniform.swell_b] {
             if swell.y <= 0.0 {
                 continue;
@@ -172,11 +179,11 @@ impl Sea<'_> {
                 offset += Vec3::new(d.x * a * cf, a * sf, d.y * a * cf);
             }
         }
-        offset.y = limit_trough(offset.y, self.field.depth(xz));
+        offset.y = limit_trough(offset.y, self.field.depth(at));
         // water.wesl's edge_fade.
         let focus = self.uniform.focus;
         if focus.z > 0.0 {
-            let d = xz.distance(Vec2::new(focus.x, focus.y));
+            let d = at.distance(Vec2::new(focus.x, focus.y));
             let fade = 1.0 - smoothstep(focus.z - 45.0, focus.z - 8.0, d);
             offset.x *= fade;
             offset.z *= fade;
@@ -240,6 +247,12 @@ mod tests {
         uniform.ice_state.x = 0.0;
         let sea = Sea { field: &field, uniform: &uniform };
         assert_eq!(sea.ice(sheltered_cold), 0.0, "summer");
+        // A cold patch over the mild coast freezes it there, and only there.
+        uniform.ice_state.x = 1.0;
+        uniform.ice_patch = Vec4::new(sheltered_mild.x, sheltered_mild.y, 100.0, 0.5);
+        let sea = Sea { field: &field, uniform: &uniform };
+        assert!(sea.ice(sheltered_mild) > 0.9, "the patch freezes");
+        assert!(sea.ice(sheltered_mild + Vec2::new(0.0, 120.0)) < 0.1, "out past its radius, mild again");
     }
 
     #[test]

@@ -85,6 +85,10 @@ struct Sea {
     ice: vec4<f32>,
     // How frozen it is now (0 none .. ~1 a winter's height), -, -, -.
     ice_state: vec4<f32>,
+    // A cold place of its own (SeaIce::patch): x, z, radius, cold (0: none).
+    ice_patch: vec4<f32>,
+    // How far the sea has flowed by (SeaDrift): x, z, -, -. The waves are as at xz + drift.
+    drift: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var open_sea: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var open_sea_sampler: sampler;
@@ -315,6 +319,10 @@ const ICE_FROM: f32 = 0.18;
 const ICE_EDGE: f32 = 0.05;
 const ICE_RAGGED: f32 = 0.08;
 const ICE_RAGGED_SCALE: f32 = 0.05;
+// (SeaIce::patch: full cold out to this share of its radius, fading away so far from land:
+// mod.rs PATCH_FULL, PATCH_SHORE.)
+const ICE_PATCH_FULL: f32 = 0.7;
+const ICE_PATCH_SHORE: vec2<f32> = vec2<f32>(18.0, 40.0);
 const ICE_BLUE: vec3<f32> = vec3<f32>(0.55, 0.68, 0.78);
 const ICE_WHITE: vec3<f32> = vec3<f32>(0.86, 0.9, 0.94);
 
@@ -325,7 +333,9 @@ fn ice_at(xz: vec2<f32>) -> f32 {
         return 0.0;
     }
     let field = sea_field(xz);
-    let cold = clamp((dot(xz, sea.ice.xy) - sea.ice.z) / sea.ice.w, 0.0, 1.0);
+    let gradient = clamp((dot(xz, sea.ice.xy) - sea.ice.z) / sea.ice.w, 0.0, 1.0);
+    let patch_cold = sea.ice_patch.w * (1.0 - smoothstep(sea.ice_patch.z * ICE_PATCH_FULL, sea.ice_patch.z, distance(xz, sea.ice_patch.xy))) * (1.0 - smoothstep(ICE_PATCH_SHORE.x, ICE_PATCH_SHORE.y, field.x));
+    let cold = max(gradient, patch_cold);
     let exposure = smoothstep(ICE_SHELTER.x, ICE_SHELTER.y, field.x) * smoothstep(ICE_SHALLOW.x, ICE_SHALLOW.y, field.y);
     let ragged = (hash_noise(xz * ICE_RAGGED_SCALE) - 0.5) * ICE_RAGGED;
     let freeze = cold * amount - ICE_EXPOSURE * exposure + ragged;
@@ -371,7 +381,8 @@ struct SeaWave {
 
 /// The waves at world point `xz` at `strength` (openness * wave scale): how far the surface
 /// moves and its normal.
-fn sea_wave(xz: vec2<f32>, strength: f32) -> SeaWave {
+fn sea_wave(at: vec2<f32>, strength: f32) -> SeaWave {
+    let xz = at + sea.drift.xy;
     var waves = WAVES;
     var offset = vec3(0.0);
     var tangent = vec3(1.0, 0.0, 0.0);
@@ -411,7 +422,8 @@ struct SeaSurface {
 
 /// `strength` as for sea_wave. `footprint`: world units a pixel covers here; waves much shorter
 /// than that fade out of the normal instead of shimmering into stripes in the distance.
-fn sea_surface(xz: vec2<f32>, strength: f32, footprint: f32) -> SeaSurface {
+fn sea_surface(at: vec2<f32>, strength: f32, footprint: f32) -> SeaSurface {
+    let xz = at + sea.drift.xy;
     var waves = WAVES;
     var tangent = vec3(1.0, 0.0, 0.0);
     var binormal = vec3(0.0, 0.0, 1.0);
@@ -650,7 +662,8 @@ fn fragment(
     if open > 0.01 {
         let d0 = vec2(cos(HIGHLIGHT_DIR), sin(HIGHLIGHT_DIR));
         // (along the crests, across them = with the wind), stretched along the crests.
-        let p = vec2(dot(xz, vec2(-d0.y, d0.x)) * 0.85, dot(xz, d0) * 1.1) * WAVE_FREQUENCY + n.xz * HIGHLIGHT_WARP;
+        let sx = xz + sea.drift.xy;
+        let p = vec2(dot(sx, vec2(-d0.y, d0.x)) * 0.85, dot(sx, d0) * 1.1) * WAVE_FREQUENCY + n.xz * HIGHLIGHT_WARP;
         let drift = vec2(cos(t * 0.4) * X_SPEED * 0.5, -t * Y_SPEED * 1.6);
         let rough = pow(clamp((voronoi(p + drift, 1.0) + voronoi(p + drift * 0.3, 2.0)) * 0.4, 0.0, 1.0), 4.5);
         let lit = clamp(0.4 + face * 3.0 + crest * 0.45, 0.08, 1.5);
@@ -697,7 +710,9 @@ fn fragment(
 
     // Foam: a band at the shore with a ragged, moving edge, plus a fainter second line offshore.
     // Smooth noise (not cells) for a ragged, drifting edge: streaks rather than honeycomb.
+    // (The shore's foam where the shore is; the sea's, flowing with it: SeaDrift.)
     let q = in.world_position.xz;
+    let qs = q + sea.drift.xy;
     let foam_noise = value_noise(q * 0.8 + offset * 1.5) * 0.6 + value_noise(q * 2.3 - offset) * 0.4;
     let edge = thickness + (foam_noise - 0.5) * FOAM_WIDTH;
     // Foam starts just off the waterline, so it doesn't trace the jagged cut either.
@@ -711,13 +726,13 @@ fn fragment(
     // Boats. All boat foam is patchy: noise thresholded by a "density" that is highest at the
     // hull and falls off sideways and with age, so the foam thins out into flecks instead of
     // ending at a hard edge. The noise is fixed in the world (only drifting with the waves).
-    let fleck = value_noise(q * 1.4 + offset * 0.5) * 0.6 + value_noise(q * 3.3 - offset) * 0.4;
+    let fleck = value_noise(qs * 1.4 + offset * 0.5) * 0.6 + value_noise(qs * 3.3 - offset) * 0.4;
 
     // Whitecaps, only out at sea and more the stronger the wind: streaks along the crests of
     // each swell's main wave (noise stretched along the crest line), breaking only in some areas
     // at a time (big slow-drifting noise).
     if open > 0.01 {
-        let gusts = smoothstep(0.4, 0.75, value_noise(q * 0.018 + vec2(t * 0.02, -t * 0.013)));
+        let gusts = smoothstep(0.4, 0.75, value_noise(qs * 0.018 + vec2(t * 0.02, -t * 0.013)));
         let rough = open * smoothstep(0.3, 1.2, sea.wave_scale) * 1.5;
         for (var sw = 0u; sw < 2u; sw++) {
             let sv = swell(sw);
@@ -725,9 +740,9 @@ fn fragment(
                 continue;
             }
             let d0 = vec2(cos(sv.x), sin(sv.x));
-            let along = dot(q, vec2(-d0.y, d0.x));
-            let across = dot(q, d0);
-            let streak = value_noise(vec2(along * 0.16, across * 0.9) + offset) * 0.55 + value_noise(q * 2.0 - offset) * 0.45;
+            let along = dot(qs, vec2(-d0.y, d0.x));
+            let across = dot(qs, d0);
+            let streak = value_noise(vec2(along * 0.16, across * 0.9) + offset) * 0.55 + value_noise(qs * 2.0 - offset) * 0.45;
             let caps = rough * gusts * smoothstep(0.5, 0.95, select(swell_crests.y, swell_crests.x, sw == 0u)) * 0.45 * min(sv.y, 1.0);
             foam = max(foam, patches(streak, caps) * 0.45);
         }
