@@ -582,7 +582,7 @@ struct WakeHistory(bevy::platform::collections::HashMap<Entity, WakeState>);
 
 /// Fills the water material's wake list from the boats nearest the camera.
 fn update_wakes(
-    sources: Query<(Entity, &GlobalTransform, Option<&bevy::camera::primitives::Aabb>), With<crate::water::depth::Wakes>>,
+    sources: Query<(Entity, &GlobalTransform, Option<&bevy::camera::primitives::Aabb>, Option<&InheritedVisibility>), With<crate::water::depth::Wakes>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     water: Option<Res<WaterData>>,
     mut materials: ResMut<Assets<WaterMaterial>>,
@@ -608,7 +608,11 @@ fn update_wakes(
     // (distance to the camera, entity, item, size)
     let mut boats: Vec<(f32, Entity, Vec4, Vec4)> = Vec::new();
     let mut seen = Vec::new();
-    for (entity, transform, aabb) in &sources {
+    for (entity, transform, aabb, shown) in &sources {
+        // (A boat hidden leaves no foam: one not yet seen had a wake on the empty sea.)
+        if shown.is_some_and(|v| !v.get()) {
+            continue;
+        }
         let (scale, rotation, _) = transform.to_scale_rotation_translation();
         // The hull's centre (the model's origin may be anywhere, e.g. at the stern).
         let pos = aabb.map_or(transform.translation(), |a| transform.transform_point(Vec3::from(a.center)));
