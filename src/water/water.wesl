@@ -539,8 +539,18 @@ fn rotate2d(theta: f32) -> mat2x2<f32> {
     return mat2x2<f32>(c, s, -s, c);
 }
 
+/// Two random numbers in 0..1 for `p`: an integer hash (pcg2d) of its bits. (The sin hash lost
+/// its precision at world coordinates in the thousands, the GPU's sin of a million: neighbouring
+/// cells alike, the whitecaps blocky squares in a gale, doomhalla bug report 20261217-121020.)
 fn random2(p: vec2<f32>) -> vec2<f32> {
-    return fract(sin(vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)))) * 43758.5453);
+    var v = bitcast<vec2<u32>>(p) * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v = v ^ (v >> vec2(16u));
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v = v ^ (v >> vec2(16u));
+    return vec2<f32>(v >> vec2(8u)) * (1.0 / 16777216.0);
 }
 
 /// Smooth value noise in 0..1.
