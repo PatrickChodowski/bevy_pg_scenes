@@ -324,6 +324,25 @@ pub struct SeaIce {
     /// (fading over `PATCH_SHORE` units from it), so its ice follows the coasts and closes the
     /// sounds, and the open water out past them stays open. Where both, the colder counts.
     pub patch: Vec4,
+    /// Unit (x, z) direction it gets warmer towards: along it from `warm_start` the gradient's cold
+    /// fades away over `warm_span` (world units; 0: no fading), so a map running south past the
+    /// cold has open water there (the Black Sea, the Mediterranean). The patch is left as it is.
+    pub warm_dir: Vec2,
+    pub warm_start: f32,
+    pub warm_span: f32,
+}
+
+impl SeaIce {
+    /// The gradient's cold at `xz` (0 .. 1), the warmth to the south taken off (not the patch,
+    /// the shelter or the amount: the shader's ice_at has those).
+    pub fn cold_at(&self, xz: Vec2) -> f32 {
+        if self.cold_span <= 0.0 {
+            return 0.0;
+        }
+        let cold = ((xz.dot(self.cold_dir) - self.cold_start) / self.cold_span).clamp(0.0, 1.0);
+        let warm = if self.warm_span > 0.0 { ((xz.dot(self.warm_dir) - self.warm_start) / self.warm_span).clamp(0.0, 1.0) } else { 0.0 };
+        cold * (1.0 - warm)
+    }
 }
 
 /// A `SeaIce::patch` is at its full cold out to this share of its radius,
@@ -333,7 +352,7 @@ pub const PATCH_SHORE: (f32, f32) = (18.0, 40.0);
 
 impl Default for SeaIce {
     fn default() -> Self {
-        Self { amount: 0.0, cold_dir: Vec2::X, cold_start: 0.0, cold_span: 1.0, patch: Vec4::ZERO }
+        Self { amount: 0.0, cold_dir: Vec2::X, cold_start: 0.0, cold_span: 1.0, patch: Vec4::ZERO, warm_dir: Vec2::Y, warm_start: 0.0, warm_span: 0.0 }
     }
 }
 
@@ -345,7 +364,8 @@ fn apply_ice(ice: Res<SeaIce>, water: Option<Res<WaterData>>, mut materials: Res
     }
     let Some(mut material) = materials.get_mut(&water.material) else { return };
     material.extension.sea.ice = Vec4::new(ice.cold_dir.x, ice.cold_dir.y, ice.cold_start, ice.cold_span.max(1e-3));
-    material.extension.sea.ice_state = Vec4::new(ice.amount.max(0.0), 0.0, 0.0, 0.0);
+    // (y: the warm direction's angle, z its start, w its span.)
+    material.extension.sea.ice_state = Vec4::new(ice.amount.max(0.0), ice.warm_dir.y.atan2(ice.warm_dir.x), ice.warm_start, ice.warm_span.max(0.0));
     material.extension.sea.ice_patch = Vec4::new(ice.patch.x, ice.patch.y, ice.patch.z.max(1e-3), ice.patch.w.max(0.0));
     *applied = Some(*ice);
 }

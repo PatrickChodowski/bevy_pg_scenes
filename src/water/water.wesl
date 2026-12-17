@@ -333,7 +333,12 @@ fn ice_at(xz: vec2<f32>) -> f32 {
         return 0.0;
     }
     let field = sea_field(xz);
-    let gradient = clamp((dot(xz, sea.ice.xy) - sea.ice.z) / sea.ice.w, 0.0, 1.0);
+    var gradient = clamp((dot(xz, sea.ice.xy) - sea.ice.z) / sea.ice.w, 0.0, 1.0);
+    // Warmer to the south (waves.rs Sea::ice the same).
+    if sea.ice_state.w > 0.0 {
+        let warm_dir = vec2<f32>(cos(sea.ice_state.y), sin(sea.ice_state.y));
+        gradient = gradient * (1.0 - clamp((dot(xz, warm_dir) - sea.ice_state.z) / sea.ice_state.w, 0.0, 1.0));
+    }
     let patch_cold = sea.ice_patch.w * (1.0 - smoothstep(sea.ice_patch.z * ICE_PATCH_FULL, sea.ice_patch.z, distance(xz, sea.ice_patch.xy))) * (1.0 - smoothstep(ICE_PATCH_SHORE.x, ICE_PATCH_SHORE.y, field.x));
     let cold = max(gradient, patch_cold);
     let exposure = smoothstep(ICE_SHELTER.x, ICE_SHELTER.y, field.x) * smoothstep(ICE_SHALLOW.x, ICE_SHALLOW.y, field.y);

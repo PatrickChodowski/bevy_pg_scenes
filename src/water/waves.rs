@@ -130,7 +130,13 @@ impl Sea<'_> {
         if amount <= 0.001 || self.uniform.enabled < 0.5 {
             return 0.0;
         }
-        let gradient = ((xz.dot(Vec2::new(u.x, u.y)) - u.z) / u.w).clamp(0.0, 1.0);
+        let mut gradient = ((xz.dot(Vec2::new(u.x, u.y)) - u.z) / u.w).clamp(0.0, 1.0);
+        // Warmer to the south (ice_state: amount, the warm direction's angle, start, span).
+        let w = self.uniform.ice_state;
+        if w.w > 0.0 {
+            let warm_dir = Vec2::new(w.y.cos(), w.y.sin());
+            gradient *= 1.0 - ((xz.dot(warm_dir) - w.z) / w.w).clamp(0.0, 1.0);
+        }
         let p = self.uniform.ice_patch;
         let shore = self.field.distance(xz);
         let patch = p.w * (1.0 - smoothstep(p.z * super::PATCH_FULL, p.z, xz.distance(Vec2::new(p.x, p.y)))) * (1.0 - smoothstep(super::PATCH_SHORE.0, super::PATCH_SHORE.1, shore));
@@ -253,6 +259,12 @@ mod tests {
         let sea = Sea { field: &field, uniform: &uniform };
         assert!(sea.ice(sheltered_mild) > 0.9, "the patch freezes");
         assert!(sea.ice(sheltered_mild + Vec2::new(0.0, 120.0)) < 0.1, "out past its radius, mild again");
+        // Warmer towards -x from x = 0 over 400: the coldest open water, far enough on, is open.
+        uniform.ice_patch = Vec4::new(0.0, 0.0, 1.0, 0.0);
+        uniform.ice_state = Vec4::new(1.0, std::f32::consts::PI, 0.0, 400.0);
+        let sea = Sea { field: &field, uniform: &uniform };
+        assert!(sea.ice(open_coldest) > 0.9, "short of the warmth, frozen still");
+        assert!(sea.ice(Vec2::new(-500.0, -10.0)) < 0.1, "past it, open");
     }
 
     #[test]
