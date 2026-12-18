@@ -15,8 +15,7 @@ serde = "1.0"
 serde_json = "1.0"
 bevy_common_assets = {version = "0.18.0", default-features = false, features = ["json"]}
 bevy_pg_core = {version = "1.20.0", git="https://www.github.com/PatrickChodowski/bevy_pg_core"}
-# bevy_pg_nav = {version = "1.30.0", git="https://www.github.com/PatrickChodowski/bevy_pg_nav"}
-bevy_pg_nav = {path="../bevy_pg_nav"}
+bevy_pg_nav = {version = "1.30.0", git="https://www.github.com/PatrickChodowski/bevy_pg_nav"}
 
 
 
@@ -36,3 +35,7 @@ debug-assertions = false
 [profile.release]
 codegen-units = 1
 lto = "thin"
+
+# Built on its own here: the local bevy_pg_nav. (Ignored where this crate is a dependency.)
+[patch."https://www.github.com/PatrickChodowski/bevy_pg_nav"]
+bevy_pg_nav = {path = "../bevy_pg_nav"}
