@@ -13,7 +13,7 @@ use bevy::asset::{io::Reader, AssetLoader, LoadContext};
 use crate::prelude::SceneData;
 use crate::types::{PreloadFocus, StreamingFocus};
 use bevy_pg_nav::prelude::{PGNavmesh, PGNavmeshType};
-use crate::terrain::{TerrainLayers, TerrainMaterial, new_splat_image, splat_loader_settings, terrain_material};
+use crate::terrain::{TerrainLayers, TerrainMaterial, ground_loader_settings, new_splat_image, splat_loader_settings, terrain_material_with_ground};
 use crate::terrain::heightmap::{chunk_mesh_lod, decode_colors, decode_heights};
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageLoaderSettings;
@@ -342,7 +342,11 @@ fn map_material(
                 None => images.add(new_splat_image(1, 1)),
             };
             let splats = [load(&meta.splat_file), load(&meta.splat_file_2)];
-            materials.add(terrain_material(layers, splats))
+            let ground = match &meta.ground_file {
+                Some(file) => ass.load_builder().with_settings(ground_loader_settings).load(format!("game_map/{}/terrain/{file}", meta.name)),
+                None => layers.no_ground.clone(),
+            };
+            materials.add(terrain_material_with_ground(layers, splats, ground))
         })
         .clone()
 }

@@ -91,11 +91,13 @@ pub struct TerrainParams {
     pub random_rotation: [Vec4; 2],
     /// Large-scale world-space brightness variation (0..1).
     pub macro_variation: [Vec4; 2],
+    /// How far the map's ground colour (satellite) recolours each layer (0..1).
+    pub ground_strength: [Vec4; 2],
     /// Regions (TerrainRegionConfig): their anchor points (world x, z, region index, 1 = used),
     pub region_points: [Vec4; MAX_REGION_POINTS],
     /// each region's tint of each layer (region * 8 + layer: RGB multipliers),
     pub region_tints: [Vec4; MAX_REGIONS * TERRAIN_LAYERS],
-    /// and (anchor points used, blend distance, -, -).
+    /// and (anchor points used, blend distance, ground colour strength overall, -).
     pub region_info: Vec4,
 }
 
@@ -121,6 +123,11 @@ pub struct TerrainLayersExtension {
     #[texture(107, dimension = "2d_array")]
     #[sampler(108)]
     pub normal: Handle<Image>,
+    /// The map's ground colour (sRGB; from satellite pictures), sampled with the mesh's UVs like
+    /// the splats. Alpha = how much it counts (0 at sea, or with no ground texture at all).
+    #[texture(109)]
+    #[sampler(110)]
+    pub ground: Handle<Image>,
 }
 
 impl MaterialExtension for TerrainLayersExtension {
@@ -134,8 +141,14 @@ pub fn terrain_base_material() -> StandardMaterial {
     StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 1.0, ..default() }
 }
 
-/// A terrain material using the two splat textures (layers 0..3, 4..7) and the shared layer textures.
+/// A terrain material using the two splat textures (layers 0..3, 4..7) and the shared layer
+/// textures, without a ground colour.
 pub fn terrain_material(layers: &TerrainLayers, splats: [Handle<Image>; SPLAT_TEXTURES]) -> TerrainMaterial {
+    terrain_material_with_ground(layers, splats, layers.no_ground.clone())
+}
+
+/// A terrain material with the map's ground colour texture (see TerrainLayersExtension::ground).
+pub fn terrain_material_with_ground(layers: &TerrainLayers, splats: [Handle<Image>; SPLAT_TEXTURES], ground: Handle<Image>) -> TerrainMaterial {
     let [splat, splat2] = splats;
     TerrainMaterial {
         base: terrain_base_material(),
@@ -145,8 +158,15 @@ pub fn terrain_material(layers: &TerrainLayers, splats: [Handle<Image>; SPLAT_TE
             splat2,
             albedo: layers.albedo.clone(),
             normal: layers.normal.clone(),
+            ground,
         },
     }
+}
+
+/// Loader settings for a map's ground colour PNG: a colour (sRGB), smooth, clamped.
+pub fn ground_loader_settings(settings: &mut ImageLoaderSettings) {
+    settings.is_srgb = true;
+    settings.sampler = splat_sampler();
 }
 
 /// Sampler for splat textures: smooth, clamped at the edges.
@@ -230,7 +250,13 @@ pub struct TerrainLayerConfig {
     /// the editor, e.g. high for roads and paths. None = keep the current brush setting.
     #[serde(default)]
     pub hardness: Option<f32>,
+    /// How far the map's ground colour (from satellite pictures) recolours this layer: 1 = it
+    /// takes the ground's colour (keeping its own texture), 0 = it keeps its own (roads, snow).
+    #[serde(default = "default_ground_strength")]
+    pub ground_strength: f32,
 }
+
+fn default_ground_strength() -> f32 { 1.0 }
 
 fn default_true() -> bool { true }
 fn default_macro_variation() -> f32 { 0.15 }
@@ -249,7 +275,12 @@ pub struct TerrainLayersConfig {
     pub regions: Vec<TerrainRegionConfig>,
     #[serde(default = "default_region_blend")]
     pub region_blend: f32,
+    /// Overall strength of the maps' ground colour (0 = off, 1 = as the layers say).
+    #[serde(default = "default_ground_colour")]
+    pub ground_colour: f32,
 }
+
+fn default_ground_colour() -> f32 { 1.0 }
 
 /// A region: where it is (anchor points, world x and z: the ground nearest them is the region's)
 /// and how it tints the layers (by name: RGB multipliers; a layer not named keeps its colour).
@@ -285,6 +316,7 @@ impl Default for TerrainLayersConfig {
                 random_rotation: true,
                 macro_variation: default_macro_variation(),
                 hardness: None,
+                ground_strength: default_ground_strength(),
             }
         };
         let mut road = layer("Dirt road", [0.52, 0.43, 0.32], 0.85, 4.0, 0.12, 0.3, NoisePattern::Packed);
@@ -293,6 +325,7 @@ impl Default for TerrainLayersConfig {
         Self {
             regions: Vec::new(),
             region_blend: default_region_blend(),
+            ground_colour: default_ground_colour(),
             layers: vec![
                 layer("Grass", [0.30, 0.45, 0.18], 0.95, 6.0, 0.35, 0.25, NoisePattern::Smooth),
                 layer("Dirt", [0.42, 0.31, 0.20], 0.95, 5.0, 0.30, 0.45, NoisePattern::Speckled),
@@ -336,6 +369,7 @@ impl TerrainLayersConfig {
             random_rotation: false,
             macro_variation: 0.0,
             hardness: None,
+            ground_strength: 0.0,
         })
     }
 
@@ -351,9 +385,10 @@ impl TerrainLayersConfig {
             anti_tiling: v(|l| if l.anti_tiling { 1.0 } else { 0.0 }),
             random_rotation: v(|l| if l.random_rotation { 1.0 } else { 0.0 }),
             macro_variation: v(|l| l.macro_variation.clamp(0.0, 1.0)),
+            ground_strength: v(|l| l.ground_strength.clamp(0.0, 1.0)),
             region_points: self.region_points(),
             region_tints: self.region_tints(),
-            region_info: Vec4::new(self.region_points().iter().filter(|p| p.w > 0.0).count() as f32, self.region_blend.max(1.0), 0.0, 0.0),
+            region_info: Vec4::new(self.region_points().iter().filter(|p| p.w > 0.0).count() as f32, self.region_blend.max(1.0), self.ground_colour.max(0.0), 0.0),
         }
     }
 
@@ -399,6 +434,8 @@ pub struct TerrainLayers {
     pub names: Vec<String>,
     /// Per configured layer: the brush hardness it suggests (see TerrainLayerConfig::hardness).
     pub hardness: Vec<Option<f32>>,
+    /// A 1x1 transparent ground colour, for maps without one.
+    pub no_ground: Handle<Image>,
     state: LayersState,
 }
 
@@ -426,6 +463,7 @@ fn setup_terrain_layers(
         params: config.params(),
         names: config.layers.iter().map(|l| l.name.clone()).collect(),
         hardness: config.layers.iter().map(|l| l.hardness).collect(),
+        no_ground: images.add(new_splat_image(1, 1)),
         state: LayersState::LoadingConfig(ass.load(source.config_path.clone())),
     });
 }

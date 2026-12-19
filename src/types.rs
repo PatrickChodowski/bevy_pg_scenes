@@ -54,6 +54,10 @@ pub struct MapMeta {
     /// Weights of layers 4..7 (second splat texture). None = none of those layers is painted.
     #[serde(default)]
     pub splat_file_2: Option<String>,
+    /// The ground's real colour (from satellite pictures, in terrain/), which recolours the
+    /// layers. None = the layers' own colours.
+    #[serde(default)]
+    pub ground_file: Option<String>,
     /// World position of the plane the map was exported from. Chunk `location`s and scene objects
     /// are relative to it, so several maps (e.g. heightmap tiles) can sit side by side.
     /// Navmeshes are already in world space. Missing in older exports = the origin.

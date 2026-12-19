@@ -34,6 +34,7 @@ struct TerrainParams {
     anti_tiling: array<vec4<f32>, 2>,
     random_rotation: array<vec4<f32>, 2>,
     macro_variation: array<vec4<f32>, 2>,
+    ground_strength: array<vec4<f32>, 2>,
     // Regions: anchor points (x, z, region, used), tints (region * 8 + layer), (points, blend).
     region_points: array<vec4<f32>, 32>,
     region_tints: array<vec4<f32>, 64>,
@@ -94,6 +95,8 @@ fn region_tint(weights: array<f32, 8>, i: i32) -> vec3<f32> {
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var albedo_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(107) var normal_array: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(108) var normal_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(109) var ground_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var ground_sampler: sampler;
 
 fn layer_param(v: array<vec4<f32>, 2>, i: i32) -> f32 {
     return v[i / 4][i % 4];
@@ -248,6 +251,11 @@ fn fragment(
 @if(VERTEX_UVS_A)
     wb = clamp(textureSample(splat2_texture, splat2_sampler, in.uv), vec4(0.0), vec4(1.0));
     let w = array<f32, 8>(wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w);
+    // The ground's real colour here (linear) and how much it counts.
+    var ground = vec4(0.0);
+@if(VERTEX_UVS_A)
+    ground = textureSample(ground_texture, ground_sampler, in.uv);
+    let ground_amount = clamp(ground.a * params.region_info.z, 0.0, 1.0);
 
     let painted = min(dot(wa, vec4(1.0)) + dot(wb, vec4(1.0)), 1.0);
     let unpainted = 1.0 - painted;
@@ -307,7 +315,10 @@ fn fragment(
         // Rescaled to the painted share, so the unpainted remainder keeps its weight.
         let k = blend[i] / max(blend_sum, 1e-5) * painted;
         let brightness = 1.0 + layer_param(params.macro_variation, i) * (macro_noise * 2.0 - 1.0);
-        albedo += samples[i].albedo * brightness * region_tint(regions, i) * k;
+        // The ground colour takes the place of the layer's average colour; its texture stays.
+        let average = textureSampleLevel(albedo_array, albedo_sampler, vec2(0.5), i, 16.0).rgb;
+        let recolour = mix(vec3(1.0), ground.rgb / max(average, vec3(0.02)), ground_amount * layer_param(params.ground_strength, i));
+        albedo += samples[i].albedo * brightness * region_tint(regions, i) * recolour * k;
         normal_ts += samples[i].normal * k;
         roughness += layer_param(params.roughness, i) * k;
     }
