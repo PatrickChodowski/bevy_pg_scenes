@@ -533,6 +533,10 @@ pub struct WakeUniform {
     pub items: [Vec4; MAX_WAKES],
     /// Per boat: hull half length, half width, speed (units/s), unused.
     pub sizes: [Vec4; MAX_WAKES],
+    /// Per boat: its waterline's height at the hull's centre, and how it rises (units per unit)
+    /// along its forward direction and along its side (forward turned left: -fwd.z, fwd.x), from
+    /// its tilt on the waves; -. (The wake source's origin is taken to be at its waterline.)
+    pub levels: [Vec4; MAX_WAKES],
     pub trail_count: u32,
     /// Trail points, oldest first per boat: world x, z, age (0 new .. 1 gone), hull half width.
     pub trail: [Vec4; MAX_TRAIL],
@@ -573,6 +577,7 @@ impl Default for WakeUniform {
             count: 0,
             items: [Vec4::ZERO; MAX_WAKES],
             sizes: [Vec4::ZERO; MAX_WAKES],
+            levels: [Vec4::ZERO; MAX_WAKES],
             trail_count: 0,
             trail: [Vec4::ZERO; MAX_TRAIL],
             trail_info: [Vec4::ZERO; MAX_TRAIL],
@@ -627,33 +632,36 @@ fn update_wakes(
     let now = time.elapsed_secs();
     let eye = cameras.iter().next().map(|c| c.translation()).unwrap_or(Vec3::ZERO);
 
-    // (distance to the camera, entity, item, size)
-    let mut boats: Vec<(f32, Entity, Vec4, Vec4)> = Vec::new();
+    // (distance to the camera, entity, item, size, level)
+    let mut boats: Vec<(f32, Entity, Vec4, Vec4, Vec4)> = Vec::new();
     let mut seen = Vec::new();
     for (entity, transform, aabb, shown) in &sources {
         // (A boat hidden leaves no foam: one not yet seen had a wake on the empty sea.)
         if shown.is_some_and(|v| !v.get()) {
             continue;
         }
-        let (scale, rotation, _) = transform.to_scale_rotation_translation();
+        let (scale, rotation, origin) = transform.to_scale_rotation_translation();
         // The hull's centre (the model's origin may be anywhere, e.g. at the stern).
         let pos = aabb.map_or(transform.translation(), |a| transform.transform_point(Vec3::from(a.center)));
         // Hull size from the mesh bounds: the longest horizontal axis is its length.
         let (mut half_len, mut half_wid, mut long_axis) = (6.0, 2.0, Vec2::Y);
+        // The rise of the hull's length and width axes (units per unit across the ground): its
+        // pitch and roll on the waves.
+        let (mut long_rise, mut wide_axis, mut wide_rise) = (0.0, Vec2::X, 0.0);
         if let Some(aabb) = aabb {
             let half = Vec3::from(aabb.half_extents) * scale;
-            let mut axes: Vec<(f32, Vec2)> = [(half.x, Vec3::X), (half.y, Vec3::Y), (half.z, Vec3::Z)]
+            let mut axes: Vec<(f32, Vec2, f32)> = [(half.x, Vec3::X), (half.y, Vec3::Y), (half.z, Vec3::Z)]
                 .into_iter()
-                .map(|(h, axis)| (h, (rotation * axis).xz()))
-                .filter(|(_, dir)| dir.length() > 0.7) // horizontal in the world
-                .map(|(h, dir)| (h, dir.normalize()))
+                .map(|(h, axis)| (h, rotation * axis))
+                .filter(|(_, dir)| dir.xz().length() > 0.7) // horizontal in the world
+                .map(|(h, dir)| (h, dir.xz().normalize(), dir.y / dir.xz().length()))
                 .collect();
             axes.sort_by(|a, b| b.0.total_cmp(&a.0));
-            if let Some(&(h, dir)) = axes.first() {
-                (half_len, long_axis) = (h, dir);
+            if let Some(&(h, dir, rise)) = axes.first() {
+                (half_len, long_axis, long_rise) = (h, dir, rise);
             }
-            if let Some(&(h, _)) = axes.get(1) {
-                half_wid = h;
+            if let Some(&(h, dir, rise)) = axes.get(1) {
+                (half_wid, wide_axis, wide_rise) = (h, dir, rise);
             }
         }
         let state = history.0.entry(entity).or_insert_with(|| WakeState { pos, dir: long_axis, ..default() });
@@ -678,12 +686,20 @@ fn update_wakes(
             state.trail.pop_front();
         }
 
+        // The waterline: through the origin, tilted as the hull is; its height at the centre and
+        // its rise along the heading and along the side the shader uses (wide_axis may point
+        // either way across).
+        let rise_along = |d: Vec2| long_rise * d.dot(long_axis) + wide_rise * d.dot(wide_axis);
+        let fwd = state.dir;
+        let level = Vec4::new(origin.y + rise_along(pos.xz() - origin.xz()), rise_along(fwd), rise_along(Vec2::new(-fwd.y, fwd.x)), 0.0);
+
         seen.push(entity);
         boats.push((
             pos.distance_squared(eye),
             entity,
             Vec4::new(pos.x, pos.z, state.dir.x, state.dir.y),
             Vec4::new(half_len, half_wid, state.speed, 0.0),
+            level,
         ));
     }
     history.0.retain(|e, _| seen.contains(e));
@@ -691,9 +707,10 @@ fn update_wakes(
 
     let mut uniform = WakeUniform::default();
     let mut n = 0;
-    for (k, (_, entity, item, size)) in boats.iter().take(MAX_WAKES).enumerate() {
+    for (k, (_, entity, item, size, level)) in boats.iter().take(MAX_WAKES).enumerate() {
         uniform.items[k] = *item;
         uniform.sizes[k] = *size;
+        uniform.levels[k] = *level;
         uniform.count = k as u32 + 1;
 
         // The boat's trail, then a live point at the stern now, so the wake reaches the boat.

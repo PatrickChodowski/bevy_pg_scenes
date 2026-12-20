@@ -23,7 +23,7 @@
 
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
-    mesh_view_bindings::globals,
+    mesh_view_bindings::{globals, view},
     mesh_functions,
     view_transformations::{depth_ndc_to_view_z, position_world_to_clip},
 };
@@ -52,6 +52,7 @@ struct Wakes {
     count: u32,
     items: array<vec4<f32>, 16>, // world x, z, forward x, z
     sizes: array<vec4<f32>, 16>, // hull half length, half width, speed, -
+    levels: array<vec4<f32>, 16>, // waterline height at the centre, its rise forward, to the side, -
     trail_count: u32,
     // Wake trails, oldest point first per boat: world x, z, age (0 new .. 1 gone), hull half width.
     trail: array<vec4<f32>, 128>,
@@ -772,6 +773,14 @@ fn fragment(
     // deck (thin water). Where the seabed is behind it instead, it's water seen under a hull
     // that's riding up on a wave, and must stay, or the sand shows through.
     var inside_hulls = 0.0;
+    // 1 where what's behind the water, inside a hull's outline, is that hull below its waterline
+    // (the bow dipped into a crest): the water stays as it is there, not faded as thin water at a
+    // shore or cut as water on the deck, or the hull showed through it as a pale patch (doomhalla
+    // bug report 20261220-152650).
+    var under_hulls = 0.0;
+    // The height (world y) of what's behind this pixel (thickness is along the view's depth).
+    let ray = normalize(in.world_position.xyz - view.world_position);
+    let behind_y = in.world_position.y + ray.y * thickness / max(dot(ray, -view.world_from_view[2].xyz), 0.1);
     // Splashes only happen next to boats (oars): only pixels near one look at them.
     var near_splashes = false;
     for (var i = 0u; i < min(wakes.count, 16u); i++) {
@@ -808,6 +817,13 @@ fn fragment(
         near_boat = max(near_boat, 1.0 - smoothstep(0.3, 2.0, hull_dist));
         near_splashes = near_splashes || hull_dist < SPLASH_REACH;
         inside_hulls = max(inside_hulls, 1.0 - smoothstep(-0.3, -0.1, hull_dist));
+        // The whole hull's outline here (to its tips, which the waterline's leaves out).
+        let uf = clamp(along / half_len, -1.0, 1.0);
+        let wf = hull_wid * pow(max(1.0 - uf * uf, 1e-3), 0.6);
+        let footprint = (1.0 - smoothstep(0.92, 1.0, abs(along) / half_len)) * (1.0 - smoothstep(wf, wf + 0.2, abs(across)));
+        let level = wakes.levels[i];
+        let waterline = level.x + along * level.y + across * level.z;
+        under_hulls = max(under_hulls, footprint * (1.0 - smoothstep(-0.25, -0.05, behind_y - waterline)));
     }
 
     // Wakes: foam along the path each boat actually took (its trail points), so it stays where
@@ -854,8 +870,8 @@ fn fragment(
 
     color = mix(color, FOAM_COLOR, foam);
     alpha = max(alpha, foam);
-    let on_deck = inside_hulls * (1.0 - smoothstep(DECK_THICKNESS, DECK_THICKNESS * 1.8, thickness));
-    alpha *= smoothstep(0.0, SHORE_FADE, thickness) * (1.0 - on_deck);
+    let on_deck = inside_hulls * (1.0 - smoothstep(DECK_THICKNESS, DECK_THICKNESS * 1.8, thickness)) * (1.0 - under_hulls);
+    alpha *= mix(smoothstep(0.0, SHORE_FADE, thickness), 1.0, under_hulls) * (1.0 - on_deck);
 
     pbr_input.material.base_color = vec4<f32>(color, alpha);
 
