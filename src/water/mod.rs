@@ -8,7 +8,7 @@ use bevy::render::render_resource::*;
 use bevy::shader::ShaderRef;
 use bevy::asset::embedded_asset;
 use libm::sinf;
-use bevy_pg_core::prelude::{GameState, EditorAsset, WaterChunk};
+use bevy_pg_core::prelude::{EditorAsset, WaterChunk};
 
 pub mod depth;
 pub mod open_sea;
@@ -180,6 +180,8 @@ impl WaveUpdate {
 }
 
 
+// (Off: its system's commented out in the plugin above.)
+#[allow(dead_code)]
 fn animate_water(
     time:      Res<Time>,
     mut water: Query<&mut Transform, With<WaterChunk>>,

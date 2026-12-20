@@ -68,6 +68,8 @@ pub(crate) fn spawn_from_map(
 }
 
 
+// (Its handle keeps the map loaded; the rest is for track_maps, parked above.)
+#[allow(dead_code)]
 #[derive(Component)]
 pub(crate) struct TrackLoadingMap {
     handle: Handle<GameMap>,

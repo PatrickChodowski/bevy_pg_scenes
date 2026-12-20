@@ -2,9 +2,8 @@ use bevy::prelude::*;
 use bevy_common_assets::json::JsonAssetPlugin;
 use bevy_pg_core::prelude::{GameState, GameStateTransition,AABB};
 
-use crate::prelude::WaterData;
 use crate::follower::{PGSceneFollowerPlugin};
-use crate::types::{GameMap, MapMeta, MapOffsets, SceneData, MapsData};
+use crate::types::{GameMap, MapMeta, MapOffsets, SceneData};
 use crate::events::{LoadMap, LoadScene};
 use crate::spawning::spawn_from_map;
 use crate::water::WaterPlugin;
@@ -53,10 +52,8 @@ impl Plugin for PGScenesPlugin {
 
 
 fn transition_load_static(
-    mut commands:           Commands,
-    ass:                    Res<AssetServer>,
-    mut meshes:             ResMut<Assets<Mesh>>,
-    mapdata:                Res<GameMap>,
+    // (Not read: it waits for the map to be there.)
+    _mapdata:               Res<GameMap>,
     // mapchunks:              Query<(Entity, &TerrainChunk)>,
     // scenechunks:            Query<(Entity, &SceneChunk)>,
     // waterchunks:            Query<(Entity, &WaterChunk)>,
@@ -223,7 +220,6 @@ fn transition_unload_scene(
 
 fn transition_load_scene_data(
     mut commands:   Commands,
-    ass:            Res<AssetServer>,
     transition:     Res<SceneTransition>
 ) {
 
@@ -274,21 +270,4 @@ fn on_load_map(
         trigger.load_terrains,
         trigger.load_scenes
     );
-}
-
-fn msg_load_map(
-    mut msgs: MessageReader<LoadMap>,
-    mut commands: Commands,
-    ass:    Res<AssetServer>
-){
-    for msg in msgs.read(){
-        spawn_from_map(
-            msg.map_path.clone(), 
-            msg.maybe_loc, 
-            &mut commands,
-            &ass,
-            msg.load_terrains,
-            msg.load_scenes
-        );
-    }
 }

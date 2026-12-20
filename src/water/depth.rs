@@ -235,6 +235,8 @@ pub fn wake_conical_frustum(
         .id();
 }
 
+// (Off: its system's commented out in the plugin above.)
+#[allow(dead_code)]
 pub fn setup_water_depth(
     mut commands: Commands,
     wake_depth_textures: Res<WakeDepthTextures>,

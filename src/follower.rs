@@ -45,7 +45,6 @@ impl Plugin for PGSceneFollowerPlugin {
             )
                 .run_if(resource_exists::<MapsData>),
         );
-        ;
     }
 }
 
