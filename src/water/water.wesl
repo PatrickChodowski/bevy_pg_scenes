@@ -51,7 +51,7 @@ import bevy_pbr::render::{
 struct Wakes {
     count: u32,
     items: array<vec4<f32>, 16>, // world x, z, forward x, z
-    sizes: array<vec4<f32>, 16>, // hull half length, half width, speed, -
+    sizes: array<vec4<f32>, 16>, // hull half length, half width, speed, 1 for no foam
     levels: array<vec4<f32>, 16>, // waterline height at the centre, its rise forward, to the side, -
     trail_count: u32,
     // Wake trails, oldest point first per boat: world x, z, age (0 new .. 1 gone), hull half width.
@@ -812,9 +812,10 @@ fn fragment(
         let bow = smoothstep(-0.3, 0.6, along / hull_len) * (1.0 - smoothstep(0.85, 1.05, along / hull_len));
         let band = 0.3 + 0.4 * moving * bow;
         let off_hull = max(hull_dist, 0.0) / band;
-        let hull_density = (0.45 + 0.25 * moving * bow) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
+        let foamy = 1.0 - size.w;
+        let hull_density = foamy * (0.45 + 0.25 * moving * bow) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
         boat_total = max(boat_total, patches(fleck, hull_density) * 0.75);
-        near_boat = max(near_boat, 1.0 - smoothstep(0.3, 2.0, hull_dist));
+        near_boat = max(near_boat, foamy * (1.0 - smoothstep(0.3, 2.0, hull_dist)));
         near_splashes = near_splashes || hull_dist < SPLASH_REACH;
         inside_hulls = max(inside_hulls, 1.0 - smoothstep(-0.3, -0.1, hull_dist));
         // The whole hull's outline here (to its tips, which the waterline's leaves out).

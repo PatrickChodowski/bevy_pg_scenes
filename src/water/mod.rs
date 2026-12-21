@@ -25,6 +25,7 @@ impl Plugin for WaterPlugin {
         app
         .insert_resource(WaveUpdate::new())
         .init_resource::<WaterSplashes>()
+        .init_resource::<HullFoam>()
         // The sea follows the wind (`follow_wind`). WeatherPlugin drives it; without that plugin
         // (e.g. the editor) the wind stays at its default, a steady moderate breeze.
         .init_resource::<crate::weather::Wind>()
@@ -531,7 +532,7 @@ pub struct WakeUniform {
     pub count: u32,
     /// Per boat: world x, z, and its forward direction (x, z).
     pub items: [Vec4; MAX_WAKES],
-    /// Per boat: hull half length, half width, speed (units/s), unused.
+    /// Per boat: hull half length, half width, speed (units/s), 1 for no foam ([`HullFoam`]).
     pub sizes: [Vec4; MAX_WAKES],
     /// Per boat: its waterline's height at the hull's centre, and how it rises (units per unit)
     /// along its forward direction and along its side (forward turned left: -fwd.z, fwd.x), from
@@ -545,6 +546,17 @@ pub struct WakeUniform {
     pub splash_count: u32,
     /// Splashes (from [`WaterSplashes`]): world x, z, radius, age (0 new .. 1 gone).
     pub splashes: [Vec4; MAX_SPLASHES],
+}
+
+/// Whether the water has foam along the boats' hulls and their wakes (it does by default). Off, it's
+/// still kept off their decks.
+#[derive(Resource)]
+pub struct HullFoam(pub bool);
+
+impl Default for HullFoam {
+    fn default() -> Self {
+        HullFoam(true)
+    }
 }
 
 /// How many splashes the water shows at once (the nearest to the camera).
@@ -616,6 +628,7 @@ fn update_wakes(
     time: Res<Time>,
     mut history: Local<WakeHistory>,
     mut splashes: ResMut<WaterSplashes>,
+    foam: Res<HullFoam>,
     drift: Option<Res<SeaDrift>>,
 ) {
     let Some(water) = water else { return };
@@ -698,7 +711,7 @@ fn update_wakes(
             pos.distance_squared(eye),
             entity,
             Vec4::new(pos.x, pos.z, state.dir.x, state.dir.y),
-            Vec4::new(half_len, half_wid, state.speed, 0.0),
+            Vec4::new(half_len, half_wid, state.speed, if foam.0 { 0.0 } else { 1.0 }),
             level,
         ));
     }
@@ -734,7 +747,7 @@ fn update_wakes(
             n += 1;
         }
     }
-    uniform.trail_count = n as u32;
+    uniform.trail_count = if foam.0 { n as u32 } else { 0 };
 
     // Splashes: age them, drop the finished ones, and show the nearest.
     splashes.0.retain_mut(|s| {
