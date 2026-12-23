@@ -61,6 +61,9 @@ struct Wakes {
     splash_count: u32,
     // Splashes (oar blades entering the water, ...): world x, z, radius, age (0 new .. 1 gone).
     splashes: array<vec4<f32>, 64>,
+    post_count: u32,
+    // Things standing in the water (water/posts.rs): world x, z, radius, -.
+    posts: array<vec4<f32>, 96>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var<uniform> wakes: Wakes;
 
@@ -810,10 +813,12 @@ fn fragment(
         let tip_dist = length(vec2(abs(along) - hull_len, across));
         let hull_dist = select(tip_dist, min(side_dist, tip_dist), abs(along) < hull_len);
         let bow = smoothstep(-0.3, 0.6, along / hull_len) * (1.0 - smoothstep(0.85, 1.05, along / hull_len));
-        let band = 0.3 + 0.4 * moving * bow;
+        // Lying still, the waves lap at her: the foam comes and goes, and runs along her sides.
+        let lap = (0.5 + 0.5 * sin(t * 1.4 + along * 0.5 + f32(i) * 1.7)) * (1.0 - moving);
+        let band = 0.3 + 0.4 * moving * bow + 0.35 * lap;
         let off_hull = max(hull_dist, 0.0) / band;
         let foamy = 1.0 - size.w;
-        let hull_density = foamy * (0.45 + 0.25 * moving * bow) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
+        let hull_density = foamy * (0.45 + 0.25 * moving * bow + 0.15 * lap) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
         boat_total = max(boat_total, patches(fleck, hull_density) * 0.75);
         near_boat = max(near_boat, foamy * (1.0 - smoothstep(0.3, 2.0, hull_dist)));
         near_splashes = near_splashes || hull_dist < SPLASH_REACH;
@@ -866,6 +871,20 @@ fn fragment(
             let density = 0.55 * life * sqrt(life) * exp(-x * x * 1.5);
             boat_total = max(boat_total, patches(fleck, density) * 0.7);
         }
+    }
+    // Things standing in the water (dock poles, rocks): the waves lap at them, a ring of foam
+    // coming and going (doomhalla bug report 20261222-121455).
+    for (var j = 0u; j < min(wakes.post_count, 96u); j++) {
+        let po = wakes.posts[j];
+        let d = distance(q, po.xy) - po.z;
+        if d > 1.6 {
+            continue;
+        }
+        let lap = 0.5 + 0.5 * sin(t * 1.6 + po.x * 0.7 + po.y * 0.4);
+        let band = 0.2 + 0.25 * lap + 0.15 * po.z;
+        let x = max(d, 0.0) / band;
+        let density = (0.4 + 0.2 * lap) * smoothstep(-0.2, 0.0, d) * exp(-x * x);
+        boat_total = max(boat_total, patches(fleck, density) * 0.7);
     }
     foam = max(foam * (1.0 - near_boat), boat_total) * (1.0 - ice);
 

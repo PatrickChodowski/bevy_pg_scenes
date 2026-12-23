@@ -76,9 +76,10 @@ pub fn navmesh_kind_name(kind: PGNavmeshType) -> &'static str {
     }
 }
 
-/// Where PGNavmesh::filename saves them, as asset paths.
+/// Where PGNavmesh::filename saves them, as asset paths: the `.nav.bin` (bevy_pg_nav's file.rs),
+/// or the old `.nav.json` where a world's are still that.
 fn navmesh_path(map: &str, kind: PGNavmeshType) -> String {
-    format!("game_map/{map}/navmesh/{map}_{}.nav.json", navmesh_kind_name(kind))
+    crate::scene_file::existing_asset(bevy_pg_nav::prelude::nav_path("game_map", map, navmesh_kind_name(kind)))
 }
 
 /// Water navmeshes (boats) are loaded this much further out (world units from the focus to a

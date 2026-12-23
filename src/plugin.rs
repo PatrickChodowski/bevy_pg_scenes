@@ -18,13 +18,15 @@ impl Plugin for PGScenesPlugin {
         .add_message::<LoadMap>()
         .add_message::<LoadScene>()
         .insert_resource(MapSettings{render_tiles: 3})
+        // Scene files, binary or JSON (scene_file.rs).
+        .init_asset::<SceneData>()
+        .register_asset_loader(crate::scene_file::SceneLoader)
         .init_resource::<MapOffsets>()
         .add_plugins(
             (
                 PGSceneFollowerPlugin, 
                 JsonAssetPlugin::<GameMap>::new(&["map.json"]),
                 JsonAssetPlugin::<MapMeta>::new(&["meta.json"]),
-                JsonAssetPlugin::<SceneData>::new(&["scene.json"]),
                 WaterPlugin,
                 crate::weather::WeatherPlugin,
                 TerrainMaterialPlugin::default(),

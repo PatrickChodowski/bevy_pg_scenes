@@ -12,6 +12,7 @@ use bevy_pg_core::prelude::{EditorAsset, WaterChunk};
 
 pub mod depth;
 pub mod open_sea;
+pub mod posts;
 pub mod rivers;
 pub mod waves;
 use crate::water::depth::WaterdepthPlugin;
@@ -36,6 +37,7 @@ impl Plugin for WaterPlugin {
         .add_plugins(WaterdepthPlugin)
         .add_plugins(OpenSeaPlugin)
         .add_plugins(rivers::RiverWaterPlugin)
+        .add_plugins(posts::plugin)
         .add_systems(PostUpdate, update_water_chunk_data)
         .init_resource::<SeaIce>()
         .init_resource::<SeaDrift>()
@@ -546,7 +548,15 @@ pub struct WakeUniform {
     pub splash_count: u32,
     /// Splashes (from [`WaterSplashes`]): world x, z, radius, age (0 new .. 1 gone).
     pub splashes: [Vec4; MAX_SPLASHES],
+    pub post_count: u32,
+    /// Things standing in the water ([`posts::WaterPosts`]): world x, z, radius, -.
+    pub posts: [Vec4; MAX_POSTS],
 }
+
+/// How many things standing in the water show foam about them at once (the nearest to the camera),
+/// and how far from it they may be (world units).
+pub const MAX_POSTS: usize = 96;
+const POSTS_SEEN: f32 = 140.0;
 
 /// Whether the water has foam along the boats' hulls and their wakes (it does by default). Off, it's
 /// still kept off their decks.
@@ -595,6 +605,8 @@ impl Default for WakeUniform {
             trail_info: [Vec4::ZERO; MAX_TRAIL],
             splash_count: 0,
             splashes: [Vec4::ZERO; MAX_SPLASHES],
+            post_count: 0,
+            posts: [Vec4::ZERO; MAX_POSTS],
         }
     }
 }
@@ -630,6 +642,7 @@ fn update_wakes(
     mut splashes: ResMut<WaterSplashes>,
     foam: Res<HullFoam>,
     drift: Option<Res<SeaDrift>>,
+    posts: Query<(&posts::WaterPosts, &InheritedVisibility)>,
 ) {
     let Some(water) = water else { return };
     let dt = time.delta_secs().max(1e-4);
@@ -761,8 +774,23 @@ fn update_wakes(
         uniform.splashes[k] = Vec4::new(s.pos.x, s.pos.y, s.radius, s.age / s.life);
         uniform.splash_count = k as u32 + 1;
     }
+    // Things standing in the water: the nearest.
+    if foam.0 {
+        let mut near: Vec<(f32, Vec3)> = posts
+            .iter()
+            .filter(|(_, shown)| shown.get())
+            .flat_map(|(p, _)| p.0.iter().copied())
+            .map(|p| (p.xy().distance_squared(eye2), p))
+            .filter(|(d, _)| *d < POSTS_SEEN * POSTS_SEEN)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (k, (_, p)) in near.iter().take(MAX_POSTS).enumerate() {
+            uniform.posts[k] = p.extend(0.0);
+            uniform.post_count = k as u32 + 1;
+        }
+    }
     let Some(material) = materials.get(&water.material) else { return };
-    if uniform.count == 0 && material.extension.wakes.count == 0 && material.extension.wakes.trail_count == 0 && uniform.splash_count == 0 && material.extension.wakes.splash_count == 0 {
+    if uniform.count == 0 && material.extension.wakes.count == 0 && material.extension.wakes.trail_count == 0 && uniform.splash_count == 0 && material.extension.wakes.splash_count == 0 && uniform.post_count == 0 && material.extension.wakes.post_count == 0 {
         return; // nothing to update (keeps the material from re-uploading every frame)
     }
     if let Some(mut material) = materials.get_mut(&water.material) {

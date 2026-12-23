@@ -8,6 +8,7 @@ pub mod plugin;
 pub mod events;
 pub mod types;
 pub mod load_assets;
+pub mod scene_file;
 
 
 pub mod prelude {
@@ -18,6 +19,7 @@ pub mod prelude {
         marker_id, marker_radius,
     };
     pub use crate::events::{LoadMap, LoadScene};
+    pub use crate::scene_file::{SCENE_EXT, SCENE_JSON_EXT, scene_ext, map_scene_file, chunk_scene_file, find_scene, map_scene_path, is_scene_file, existing_asset, SceneLoader};
     pub use crate::plugin::{PGScenesPlugin, ScenesSet, LoadPlayerScene, SceneTransition, SetScene, MapSettings};
     pub use crate::water::depth::{Wakes, WakeHitter, render_to_depth};
     pub use crate::terrain::{
