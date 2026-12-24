@@ -634,7 +634,7 @@ struct WakeHistory(bevy::platform::collections::HashMap<Entity, WakeState>);
 /// Fills the water material's wake list from the boats nearest the camera.
 fn update_wakes(
     sources: Query<(Entity, &GlobalTransform, Option<&bevy::camera::primitives::Aabb>, Option<&InheritedVisibility>), With<crate::water::depth::Wakes>>,
-    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    cameras: Query<(&GlobalTransform, &Camera, Option<&bevy::camera::RenderTarget>), With<Camera3d>>,
     water: Option<Res<WaterData>>,
     mut materials: ResMut<Assets<WaterMaterial>>,
     time: Res<Time>,
@@ -656,7 +656,19 @@ fn update_wakes(
         }
     }
     let now = time.elapsed_secs();
-    let eye = cameras.iter().next().map(|c| c.translation()).unwrap_or(Vec3::ZERO);
+    // The eye one sees through: not the water depth's own camera (depth.rs, drawn to no window),
+    // which came first and stood far off, so no post was ever near enough to show.
+    let view = cameras
+        .iter()
+        .filter(|(_, c, target)| c.is_active && !matches!(target, Some(bevy::camera::RenderTarget::None { .. })))
+        .max_by_key(|(_, c, _)| c.order)
+        .map(|(t, ..)| *t);
+    let eye = view.map_or(Vec3::ZERO, |t| t.translation());
+    // Where it looks on the water (the middle of the view; the eye itself, looking up).
+    let looked_at = view.map_or(Vec2::ZERO, |t| {
+        let (at, ahead) = (t.translation(), t.forward());
+        if ahead.y < -0.05 && at.y > 0.0 { (at + ahead * (at.y / -ahead.y)).xz() } else { at.xz() }
+    });
 
     // (distance to the camera, entity, item, size, level)
     let mut boats: Vec<(f32, Entity, Vec4, Vec4, Vec4)> = Vec::new();
@@ -774,13 +786,16 @@ fn update_wakes(
         uniform.splashes[k] = Vec4::new(s.pos.x, s.pos.y, s.radius, s.age / s.life);
         uniform.splash_count = k as u32 + 1;
     }
-    // Things standing in the water: the nearest.
+    // Things standing in the water: the nearest the middle of the view.
     if foam.0 {
         let mut near: Vec<(f32, Vec3)> = posts
             .iter()
             .filter(|(_, shown)| shown.get())
             .flat_map(|(p, _)| p.0.iter().copied())
-            .map(|p| (p.xy().distance_squared(eye2), p))
+            // (Nearest the middle of the view: by the eye's, seen from above and far south of it,
+            // a shore's rocks took every place, and the boathouse in view had none: bug report
+            // 20261223-113934.)
+            .map(|p| (p.xy().distance_squared(looked_at), p))
             .filter(|(d, _)| *d < POSTS_SEEN * POSTS_SEEN)
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
