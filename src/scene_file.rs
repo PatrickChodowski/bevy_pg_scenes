@@ -187,6 +187,28 @@ mod tests {
         assert!(same(&scene, &back));
     }
 
+    /// The same objects, held in maps that iterate differently (another capacity, another
+    /// order put in): the same bytes (written sorted by name).
+    #[test]
+    fn same_scene_same_bytes() {
+        use crate::types::SceneObjectData;
+        use bevy::prelude::{Name, Vec3};
+        let object = |x: f32| SceneObjectData { editor_asset: bevy_pg_core::prelude::EditorAsset::Scene("tree".into()), location: Vec3::new(x, 0.0, 0.0), rotation: Vec3::ZERO, scale: Vec3::ONE, data: None };
+        let names: Vec<String> = (0..60).map(|i| format!("SM_Env_Tree_{i:02}")).collect();
+        let scene = |capacity: usize, reverse: bool| {
+            let mut objects = bevy::platform::collections::HashMap::with_capacity(capacity);
+            let order: Vec<usize> = if reverse { (0..names.len()).rev().collect() } else { (0..names.len()).collect() };
+            for i in order {
+                objects.insert(Name::new(names[i].clone()), vec![object(i as f32)]);
+            }
+            SceneData { saved_loc: Vec3::ZERO, objects }
+        };
+        let (a, b) = (scene(0, false), scene(4096, true));
+        assert_ne!(a.objects.keys().next(), b.objects.keys().next(), "the two maps should iterate differently");
+        assert_eq!(a.to_bytes().unwrap(), b.to_bytes().unwrap());
+        assert!(same(&SceneData::from_bytes(&a.to_bytes().unwrap()).unwrap(), &b));
+    }
+
     /// Whether two scenes hold the same objects (the map's order is free).
     pub(crate) fn same(a: &SceneData, b: &SceneData) -> bool {
         a.saved_loc == b.saved_loc

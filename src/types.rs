@@ -138,7 +138,22 @@ impl PGSerializedMesh {
 #[derive(Debug, Clone, Serialize, Deserialize, bevy::asset::Asset, bevy::reflect::TypePath)]
 pub struct SceneData {
     pub saved_loc:   Vec3,  // Origin point of scene
+    /// Written sorted by name ([`sorted_objects`]): the same scene gives the same file, so a tool
+    /// that rewrites a scene changes only what it changed (a HashMap's order is new each run:
+    /// regenerating a few towns' people rewrote ~1700 files as pure reordering).
+    #[serde(serialize_with = "sorted_objects")]
     pub objects:  HashMap<Name, Vec<SceneObjectData>>
+}
+
+fn sorted_objects<S: serde::Serializer>(objects: &HashMap<Name, Vec<SceneObjectData>>, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut keys: Vec<&Name> = objects.keys().collect();
+    keys.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut map = s.serialize_map(Some(keys.len()))?;
+    for k in keys {
+        map.serialize_entry(k, &objects[k])?;
+    }
+    map.end()
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, Component, Default)]
@@ -177,8 +192,14 @@ pub struct SceneObjectData {
     pub location:     Vec3,
     pub rotation:     Vec3,
     pub scale:        Vec3,
-    pub data:         Option<HashMap<String,String>>  // Hold NPC Type etc.
+    /// Holds NPC Type etc. Written sorted by key, as [`SceneData::objects`].
+    #[serde(serialize_with = "sorted_data")]
+    pub data:         Option<HashMap<String,String>>
 } 
+
+fn sorted_data<S: serde::Serializer>(data: &Option<HashMap<String, String>>, s: S) -> Result<S::Ok, S::Error> {
+    data.as_ref().map(|d| d.iter().collect::<std::collections::BTreeMap<_, _>>()).serialize(s)
+}
 impl SceneObjectData {
     pub fn transform(&self, origin: &Vec3) -> Transform {
         Transform::from_translation(self.location + origin)
