@@ -26,6 +26,7 @@ impl Plugin for PGSceneFollowerPlugin {
         app
         .init_asset_loader::<SerializedMeshLoader>()
         .init_resource::<LoadedNavmeshes>()
+        .init_resource::<bevy_pg_nav::prelude::TerrainHeights>()
         .init_resource::<DesiredChunks>()
         .init_resource::<LoadedChunks>()
         .insert_resource(ChunkStreaming::default())
@@ -554,6 +555,7 @@ fn build_heightmap_chunks(
     pending: Query<(Entity, &ChunkHeightmapPending, &Transform)>,
     mut decoded: Local<DecodedMaps>,
     mut far_water: Local<Option<Handle<Mesh>>>,
+    mut terrain: ResMut<bevy_pg_nav::prelude::TerrainHeights>,
 ) {
     if pending.is_empty() {
         // Nothing to build: let the decoded copies go.
@@ -589,6 +591,10 @@ fn build_heightmap_chunks(
                 commands.entity(entity).remove::<ChunkHeightmapPending>();
                 continue;
             };
+            // Its ground kept for feet on the terrain (bevy_pg_nav TerrainHeights).
+            if let Some(meta) = maps.data.get(&pending.map) {
+                terrain.insert(&pending.map, map_ground(hm, &heights, Vec3::from(meta.origin)));
+            }
             decoded.0.insert(pending.map.clone(), (pending.heights.id(), std::sync::Arc::new(heights), colors));
         }
         let (_, heights, colors) = &decoded.0[&pending.map];
@@ -623,6 +629,15 @@ fn build_heightmap_chunks(
         }
         commands.entity(entity).insert(Mesh3d(meshes.add(mesh))).remove::<ChunkHeightmapPending>();
     }
+}
+
+/// A map's ground in world space from its decoded heights (the padded grid), the samples the
+/// chunk meshes stand on, at the map's `origin`.
+pub fn map_ground(hm: &crate::terrain::heightmap::MapHeightmap, heights: &[f32], origin: Vec3) -> bevy_pg_nav::prelude::Ground {
+    let (n, stride, apron) = (hm.samples as usize, hm.stride(), hm.apron as usize);
+    let y = (0..n * n).map(|k| heights[(k / n + apron) * stride + k % n + apron] + origin.y).collect();
+    let lo = origin.xz() + hm.local_xz(0, 0);
+    bevy_pg_nav::prelude::Ground { lo, step: hm.spacing(), nx: n, nz: n, y }
 }
 
 /// A mesh's XZ extent (min, max) and its lowest Y.
@@ -753,5 +768,41 @@ fn spawn_chunk_objects(
             })
             .remove::<ChunkPending>()
             .insert(Visibility::Inherited);
+    }
+}
+
+#[cfg(test)]
+mod ground_tests {
+    use super::*;
+    use crate::terrain::heightmap::{chunk_mesh, MapHeightmap};
+    use bevy::mesh::{Indices, VertexAttributeValues};
+
+    /// The ground kept for feet is the terrain drawn: at every chunk vertex, and inside every
+    /// triangle (the same diagonal).
+    #[test]
+    fn map_ground_is_the_chunk_meshes() {
+        let hm = MapHeightmap {
+            file: String::new(), colors_file: None, samples: 9, apron: 1, width: 16.0, depth: 16.0,
+            height_min: 0.0, height_max: 1.0, chunk_quads: 4, water_look_file: None, water_flow_file: None,
+        };
+        let stride = hm.stride();
+        let heights: Vec<f32> = (0..stride * stride).map(|k| (((k % stride) * 7 + (k / stride) * 13) % 5) as f32 * 0.3).collect();
+        let origin = Vec3::new(100.0, 2.0, -40.0);
+        let ground = map_ground(&hm, &heights, origin);
+        let center = Vec3::new(-4.0, 0.0, 4.0);
+        let mesh = chunk_mesh(&hm, &heights, None, 0, 1, center);
+        let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+        let world: Vec<Vec3> = pos.iter().map(|p| Vec3::from(*p) + center + origin).collect();
+        for p in &world {
+            let (h, _) = ground.on_mesh(p.xz()).unwrap();
+            assert!((h - p.y).abs() < 1e-4, "at {p}: {h}");
+        }
+        let Some(Indices::U32(idx)) = mesh.indices() else { panic!() };
+        for t in idx.chunks(3) {
+            let [a, b, c] = [world[t[0] as usize], world[t[1] as usize], world[t[2] as usize]];
+            let m = (a + b + c) / 3.0;
+            let (h, _) = ground.on_mesh(m.xz()).unwrap();
+            assert!((h - m.y).abs() < 1e-4, "inside {m}: {h}");
+        }
     }
 }
