@@ -39,6 +39,9 @@ struct TerrainParams {
     region_points: array<vec4<f32>, 32>,
     region_tints: array<vec4<f32>, 64>,
     region_info: vec4<f32>,
+    // Snow: (amount, latitude at z_lat, z_lat, units a degree), cold east: (dir x, z, start, span).
+    snow: vec4<f32>,
+    snow_cold: vec4<f32>,
 }
 
 const LAYERS: i32 = 8;
@@ -321,6 +324,26 @@ fn fragment(
         albedo += samples[i].albedo * brightness * region_tint(regions, i) * recolour * k;
         normal_ts += samples[i].normal * k;
         roughness += layer_param(params.roughness, i) * k;
+    }
+
+    // Snow (bevy_pg_scenes TerrainSnow): above the snowline, on ground flat enough to hold it.
+    // The line (world units of height, ~60 m each) by latitude: in summer on the high peaks
+    // only, in midwinter down to the sea in the north, the hills in the middle, the mountains in
+    // the south; lower to the east, where it's colder. Its edge broken by noise.
+    let snow_amount = params.snow.x;
+    if snow_amount > 0.001 {
+        let lat = params.snow.y - (world_xz.y - params.snow.z) / params.snow.w;
+        let east = clamp((dot(world_xz, params.snow_cold.xy) - params.snow_cold.z) / params.snow_cold.w, 0.0, 1.0);
+        let summer_line = clamp(18.0 + (62.0 - lat) * 2.0, 18.0, 55.0);
+        let winter_line = clamp((52.0 - lat) * 3.0, -6.0, 30.0) - east * 8.0;
+        let line = mix(summer_line, winter_line, snow_amount);
+        let jitter = (value_noise(world_xz * 0.045) * 2.0 - 1.0) * 3.0 + (value_noise(world_xz * 0.31 + 91.0) * 2.0 - 1.0) * 0.8;
+        let flat = smoothstep(0.55, 0.82, normalize(pbr_input.world_normal).y);
+        let cover = smoothstep(line - 2.0, line + 2.0, in.world_position.y + jitter) * flat;
+        let snow_colour = vec3(0.86, 0.89, 0.94) * (0.93 + macro_noise * 0.1);
+        albedo = mix(albedo, snow_colour, cover * 0.92);
+        roughness = mix(roughness, 0.55, cover);
+        normal_ts = mix(normal_ts, vec3(0.0, 0.0, 1.0), cover * 0.6);
     }
 
     // base_color already holds material colour * vertex colour: keep that as a tint.

@@ -72,7 +72,8 @@ impl Plugin for TerrainMaterialPlugin {
             asset_prefix: self.asset_prefix.clone(),
         })
         .add_systems(PreStartup, setup_terrain_layers)
-        .add_systems(Update, (apply_layer_config, build_layer_textures).chain());
+        .init_resource::<TerrainSnow>()
+        .add_systems(Update, (apply_layer_config, build_layer_textures, apply_snow).chain());
     }
 }
 
@@ -99,6 +100,45 @@ pub struct TerrainParams {
     pub region_tints: [Vec4; MAX_REGIONS * TERRAIN_LAYERS],
     /// and (anchor points used, blend distance, ground colour strength overall, -).
     pub region_info: Vec4,
+    /// Snow on the ground ([`TerrainSnow`]): (how far winter's come 0..1, the latitude at
+    /// `z_lat`, world z there, world units a degree of latitude),
+    pub snow: Vec4,
+    /// and the cold to the east: (direction x, z, where it starts, how far on it's full).
+    pub snow_cold: Vec4,
+}
+
+/// Snow on the ground, set by the game: `amount` how far winter's come (0 none: summer's
+/// snowline, on the highest peaks only; 1 midwinter's). The snowline comes down with it, the
+/// farther north (by latitude, worked out from world z: `lat` at `z_lat`, `units_per_degree`)
+/// and east (`cold_dir`, from `cold_start` to full `cold_span` on) the lower, to the sea in the
+/// cold north: so it creeps down from the peaks over the autumn and back up in spring.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Default)]
+pub struct TerrainSnow {
+    pub amount: f32,
+    pub lat: f32,
+    pub z_lat: f32,
+    pub units_per_degree: f32,
+    pub cold_dir: Vec2,
+    pub cold_start: f32,
+    pub cold_span: f32,
+}
+
+/// `TerrainSnow` into every terrain material (and the ones made after: `TerrainLayers::params`).
+fn apply_snow(snow: Res<TerrainSnow>, mut layers: ResMut<TerrainLayers>, mut materials: ResMut<Assets<TerrainMaterial>>, mut applied: Local<Option<TerrainSnow>>) {
+    if *applied == Some(*snow) && !layers.is_changed() {
+        return;
+    }
+    let want = (
+        Vec4::new(snow.amount.clamp(0.0, 1.0), snow.lat, snow.z_lat, snow.units_per_degree.max(1e-3)),
+        Vec4::new(snow.cold_dir.x, snow.cold_dir.y, snow.cold_start, snow.cold_span.max(1e-3)),
+    );
+    *applied = Some(*snow);
+    if (layers.params.snow, layers.params.snow_cold) == want {
+        return;
+    }
+    layers.params.snow = want.0;
+    layers.params.snow_cold = want.1;
+    refresh_materials(&layers, &mut materials);
 }
 
 /// At most so many regions, and anchor points over them all.
@@ -389,6 +429,8 @@ impl TerrainLayersConfig {
             region_points: self.region_points(),
             region_tints: self.region_tints(),
             region_info: Vec4::new(self.region_points().iter().filter(|p| p.w > 0.0).count() as f32, self.region_blend.max(1.0), self.ground_colour.max(0.0), 0.0),
+            snow: Vec4::ZERO,
+            snow_cold: Vec4::new(1.0, 0.0, 0.0, 1.0),
         }
     }
 
@@ -490,7 +532,9 @@ fn apply_layer_config(
         _ => return,
     };
 
+    let snow = (layers.params.snow, layers.params.snow_cold);
     layers.params = config.params();
+    (layers.params.snow, layers.params.snow_cold) = snow;
     layers.names = config.layers.iter().map(|l| l.name.clone()).collect();
     layers.hardness = config.layers.iter().map(|l| l.hardness).collect();
     let (albedo, normal) = placeholder_arrays(&config);

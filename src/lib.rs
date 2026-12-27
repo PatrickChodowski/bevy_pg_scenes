@@ -23,7 +23,7 @@ pub mod prelude {
     pub use crate::plugin::{PGScenesPlugin, ScenesSet, LoadPlayerScene, SceneTransition, SetScene, MapSettings};
     pub use crate::water::depth::{Wakes, WakeHitter, render_to_depth};
     pub use crate::terrain::{
-        TerrainMaterialPlugin, TerrainMaterial, TerrainLayersExtension, TerrainLayers, TerrainLayersConfig,
+        TerrainMaterialPlugin, TerrainMaterial, TerrainLayersExtension, TerrainLayers, TerrainLayersConfig, TerrainSnow,
         TerrainLayerConfig, TerrainRegionConfig, TerrainParams, TERRAIN_LAYERS, MAX_REGIONS, MAX_REGION_POINTS, SPLAT_TEXTURES, terrain_material, terrain_material_with_ground, ground_loader_settings, terrain_base_material,
         new_splat_image, splat_sampler, splat_loader_settings, rgba8_pixels, NoisePattern,
     };
