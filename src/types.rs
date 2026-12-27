@@ -256,6 +256,9 @@ pub const MARKER_EXITPORT: usize = 2;
 pub const MARKER_NPC: usize = 3;
 /// A fire (a town's plaza fire): the game builds and lights it there (lit from dusk to dawn).
 pub const MARKER_FIRE: usize = 4;
+/// A berth: where a ship lies alongside a pier (the marker at the pier's side; `MARKER_BOW`,
+/// `MARKER_OUT` and its scale, the biggest ship it takes, say how she lies).
+pub const MARKER_BERTH: usize = 5;
 
 /// `Marker::id` for an `EditorAsset::Marker` name; None for an unknown name.
 pub fn marker_id(name: &str) -> Option<usize> {
@@ -265,6 +268,7 @@ pub fn marker_id(name: &str) -> Option<usize> {
         "Marker_ExitPort" => Some(MARKER_EXITPORT),
         "Marker_NPC" => Some(MARKER_NPC),
         "Marker_Fire" => Some(MARKER_FIRE),
+        "Marker_Berth" => Some(MARKER_BERTH),
         _ => None,
     }
 }
@@ -280,6 +284,10 @@ pub fn marker_radius(scale: Vec3) -> f32 {
 pub const MARKER_NAME: &str = "Name";
 /// On a port marker: the name of the city it belongs to (else: the city whose circle it's in).
 pub const MARKER_CITY: &str = "city";
+/// On a berth marker: the way a ship's bow points lying there, and the way out from the pier to
+/// where she lies ("x,z", unit vectors).
+pub const MARKER_BOW: &str = "bow";
+pub const MARKER_OUT: &str = "out";
 /// Settlement tier (1 = major centre).
 pub const MARKER_TIER: &str = "tier";
 /// On an NPC marker (`MARKER_CITY` names its town; its radius is how far it wanders):
