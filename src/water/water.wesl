@@ -1,4 +1,4 @@
-// Water: animated voronoi highlights, depth-based colour and opacity, and shoreline foam.
+// Water: wind ripples that take the light and the sky, depth-based colour and opacity, and shoreline foam.
 //
 // Depth comes from the camera's depth prepass (add `DepthPrepass` to the camera): the distance
 // along the view ray between the water surface and the ground behind it ("thickness"). Shallow
@@ -23,7 +23,7 @@
 
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
-    mesh_view_bindings::{globals, view},
+    mesh_view_bindings::{globals, lights, view},
     mesh_functions,
     view_transformations::{depth_ndc_to_view_z, position_world_to_clip},
 };
@@ -165,7 +165,9 @@ fn river_ripples(xz: vec2<f32>, dir: vec2<f32>, speed: f32, t: f32) -> f32 {
 }
 
 fn ripple_cells(p: vec2<f32>) -> f32 {
-    return pow(clamp((voronoi(p, 1.0) + voronoi(p * 0.55 + vec2(3.1, 1.7), 2.0)) * 0.4, 0.0, 1.0), 4.0);
+    let ridge = 1.0 - abs(2.0 * value_noise(p * 1.7) - 1.0);
+    let fine = 1.0 - abs(2.0 * value_noise(p * 3.9 + vec2(3.1, 1.7)) - 1.0);
+    return pow(ridge * 0.6 + fine * 0.4, 6.0) * 0.12;
 }
 
 /// Rain on the water (Sea::rain): rings spreading from the drops. The water is cut into world
@@ -246,7 +248,7 @@ const WAVES: array<vec4<f32>, 4> = array<vec4<f32>, 4>(
     vec4<f32>(-0.6, 17.0, 0.13, 0.025),
     vec4<f32>(0.6, 9.5, 0.10, 0.04),
 );
-/// The open-sea highlights' frame: fixed, as turning it would swim the pattern.
+/// Where the wind's ripples run: fixed, as turning it would swim the pattern.
 const HIGHLIGHT_DIR: f32 = 0.35;
 
 /// Swell `s` (0 = a, 1 = b): its direction and weight.
@@ -293,12 +295,13 @@ fn hash_noise(p: vec2<f32>) -> f32 {
 /// Kept close to DEEP_COLOR, so open sea is the same water, just rougher.
 const OPEN_SEA_COLOR: vec3<f32> = vec3<f32>(0.0052, 0.0116, 0.0185);
 const CREST_COLOR: vec3<f32> = vec3<f32>(0.0273, 0.0545, 0.0802);
-/// How far (voronoi cells per unit of normal tilt) the waves bend the highlights at sea.
-const HIGHLIGHT_WARP: f32 = 2.5;
 /// Sky reflected by the wave faces tilted away from the camera (a stylised fresnel: there's no
 /// environment map for the PBR reflections to show).
 const SKY_COLOR: vec3<f32> = vec3<f32>(0.40, 0.45, 0.50);
 const SKY_REFLECTION: f32 = 0.4;
+/// The same on the wind's ripples, and how much their faces lighten and darken by the sun.
+const RIPPLE_SKY: f32 = 0.16;
+const RIPPLE_SHADE: f32 = 2.6;
 /// Direction the wave faces are shaded from (towards the sun, roughly).
 const SEA_LIGHT: vec3<f32> = vec3<f32>(-0.45, 0.8, -0.4);
 
@@ -527,12 +530,12 @@ const X_SPEED: f32 = 0.3;
 const WAVE_FREQUENCY: f32 = 0.15;
 
 const DEEP_COLOR: vec3<f32> = vec3<f32>(0.0070, 0.0168, 0.0252);
-const SHALLOW_COLOR: vec3<f32> = vec3<f32>(0.0284, 0.0685, 0.0704);
+const SHALLOW_COLOR: vec3<f32> = vec3<f32>(0.0300, 0.0850, 0.0800);
 const HIGHLIGHT_COLOR: vec3<f32> = vec3<f32>(0.58, 0.63, 0.66);
 const FOAM_COLOR: vec3<f32> = vec3<f32>(0.72, 0.76, 0.77);
 /// Thickness (world units along the view ray) at which water is fully deep-coloured / opaque.
 const DEEP_THICKNESS: f32 = 3.0;
-const SHALLOW_ALPHA: f32 = 0.6;
+const SHALLOW_ALPHA: f32 = 0.45;
 /// Over this last bit of thickness the water fades out completely, so the line where the flat
 /// water cuts the terrain's triangles becomes a soft edge instead of a jagged one.
 const SHORE_FADE: f32 = 0.3;
@@ -540,7 +543,7 @@ const SHORE_FADE: f32 = 0.3;
 const FOAM_STRENGTH: f32 = 0.45;
 const DEEP_ALPHA: f32 = 0.97;
 /// Width of the foam band at the shore (world units of thickness).
-const FOAM_WIDTH: f32 = 0.3;
+const FOAM_WIDTH: f32 = 0.45;
 
 fn rotate2d(theta: f32) -> mat2x2<f32> {
     let c = cos(theta);
@@ -581,17 +584,48 @@ fn patches(n: f32, density: f32) -> f32 {
     return smoothstep(threshold, threshold + 0.25, n) * step(0.001, density);
 }
 
-fn voronoi(p: vec2<f32>, density: f32) -> f32 {
-    let id = floor(p * density);
-    var min_dist = 1.0;
-    for (var dy: i32 = -1; dy <= 1; dy++) {
-        for (var dx: i32 = -1; dx <= 1; dx++) {
-            let neighbor = id + vec2<f32>(f32(dx), f32(dy));
-            let point = neighbor + random2(neighbor);
-            min_dist = min(min_dist, length(point - p * density));
+/// The slope (d/dx, d/dy) of smooth gradient noise at `p`: about -1..1.
+fn noise_slope(p: vec2<f32>) -> vec2<f32> {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    let ga = random2(i) * 2.0 - 1.0;
+    let gb = random2(i + vec2(1.0, 0.0)) * 2.0 - 1.0;
+    let gc = random2(i + vec2(0.0, 1.0)) * 2.0 - 1.0;
+    let gd = random2(i + vec2(1.0, 1.0)) * 2.0 - 1.0;
+    let a = dot(ga, f);
+    let b = dot(gb, f - vec2(1.0, 0.0));
+    let c = dot(gc, f - vec2(0.0, 1.0));
+    let d = dot(gd, f - vec2(1.0, 1.0));
+    return ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd) + du * (u.yx * (a - b - c + d) + vec2(b, c) - a);
+}
+
+/// Wind ripples: turn from the wind (radians), waves a world unit, slope, speed (units / s).
+const RIPPLES: array<vec4<f32>, 4> = array<vec4<f32>, 4>(
+    vec4<f32>(0.0, 0.16, 0.085, 1.1),
+    vec4<f32>(0.75, 0.37, 0.09, 0.8),
+    vec4<f32>(-0.65, 0.85, 0.1, 0.6),
+    vec4<f32>(0.3, 1.9, 0.1, 0.45),
+);
+
+/// The slope of the wind's ripples at `xz`: crests across the wind, longer than they're wide. Those
+/// finer than a pixel (`footprint`, world units) can show are left out, not to shimmer.
+fn ripples(xz: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
+    var slope = vec2(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        var waves = RIPPLES;
+        let r = waves[i];
+        let seen = 1.0 - smoothstep(0.12, 0.4, footprint * r.y);
+        if seen <= 0.0 {
+            continue;
         }
+        let d = vec2(cos(HIGHLIGHT_DIR + r.x), sin(HIGHLIGHT_DIR + r.x));
+        let along = vec2(-d.y, d.x);
+        let g = noise_slope(vec2((dot(xz, d) - t * r.w) * r.y, dot(xz, along) * r.y * 0.62) + f32(i) * 17.3);
+        slope += (d * g.x + along * g.y * 0.62) * r.z * seen;
     }
-    return min_dist;
+    return slope;
 }
 
 @fragment
@@ -666,32 +700,25 @@ fn fragment(
         rain_glint = rings.z;
     }
 
-    // Highlights: the voronoi light pattern. Along the coast as it always was. Out at sea the same
-    // pattern, but carried by the swell: drifting with the wind, stretched along the crests, bent
-    // by the waves (like light refracting through them) and lit by them (bright on the crests
-    // and the faces towards the light, faint in the troughs). Two variants blended by openness,
-    // each only where it shows (blending the coordinates instead would smear the pattern more
-    // and more over time).
-    var h = 0.0;
-    if open < 0.99 {
-        let p = xz * WAVE_FREQUENCY * rotate2d(NEG_HALF_PI);
-        let calm = pow(clamp((voronoi(p + offset, 1.0) + voronoi(p + offset * 0.2, 2.0)) * 0.4, 0.0, 1.0), 4.5);
-        h += calm * (1.0 - open);
+    // The wind's ripples tilt the surface: their faces take the light, show more or less of the sky,
+    // and glitter towards the sun. Gusts roughen it in broad patches with smoother, darker water between.
+    let flowing = xz + sea.drift.xy;
+    let gust = value_noise(flowing * 0.022 - vec2(t * 0.035, t * 0.012)) * 0.7 + value_noise(flowing * 0.07 - vec2(t * 0.06, 0.0)) * 0.3;
+    let tilt = ripples(flowing, t, footprint) * mix(0.55, 1.35, smoothstep(0.3, 0.7, gust)) * clamp(0.7 + 0.4 * sea.wave_scale, 0.6, 1.4);
+    let rippled = normalize(n - vec3(tilt.x, 0.0, tilt.y));
+    let to_eye = normalize(pbr_input.V);
+    var to_sun = normalize(SEA_LIGHT);
+    if lights.n_directional_lights > 0u {
+        to_sun = lights.directional_lights[0].direction_to_light;
     }
-    if open > 0.01 {
-        let d0 = vec2(cos(HIGHLIGHT_DIR), sin(HIGHLIGHT_DIR));
-        // (along the crests, across them = with the wind), stretched along the crests.
-        let sx = xz + sea.drift.xy;
-        let p = vec2(dot(sx, vec2(-d0.y, d0.x)) * 0.85, dot(sx, d0) * 1.1) * WAVE_FREQUENCY + n.xz * HIGHLIGHT_WARP;
-        let drift = vec2(cos(t * 0.4) * X_SPEED * 0.5, -t * Y_SPEED * 1.6);
-        let rough = pow(clamp((voronoi(p + drift, 1.0) + voronoi(p + drift * 0.3, 2.0)) * 0.4, 0.0, 1.0), 4.5);
-        let lit = clamp(0.4 + face * 3.0 + crest * 0.45, 0.08, 1.5);
-        // In the distance the cells get squashed by the view into rows of blotches (a checker
-        // board): fade them to their average instead.
-        let far = smoothstep(0.35, 1.2, footprint);
-        h += mix(rough * lit, 0.06, far * 0.8) * open;
-    }
-    var color = water_color + vec3(h) * HIGHLIGHT_COLOR;
+    let lit = dot(rippled - n, to_sun);
+    let sky_seen = pow(1.0 - clamp(dot(rippled, to_eye), 0.0, 1.0), 3.0);
+    let toward_sun = max(dot(rippled, normalize(to_sun + to_eye)), 0.0);
+    let glitter = pow(toward_sun, 32.0) * 0.012 + pow(toward_sun, 300.0) * 0.16;
+    // (How much of all that: `shine`, for rivers less.)
+    let shine = SKY_COLOR * sky_seen * RIPPLE_SKY + vec3(1.0, 0.95, 0.85) * glitter;
+    let shade = clamp(1.0 + lit * RIPPLE_SHADE, 0.45, 1.9) * mix(0.9, 1.12, gust);
+    var color = water_color * shade + shine;
     var alpha = mix(SHALLOW_ALPHA, DEEP_ALPHA, deep);
 
     // Rivers and lakes: their own colour, darker where deep; the light pattern drifting
@@ -702,7 +729,7 @@ fn fragment(
         let tint = mix(water_color, river.color * mix(1.0, 0.6, deep), RIVER_TINT);
         let ripples = river_ripples(xz + offset * 0.3, river.dir, river.speed, t) * mix(0.75, 0.35, murk);
         let glint = mix(HIGHLIGHT_COLOR, river.color * 1.6 + vec3(0.15), 0.5);
-        let river_color = tint + vec3(ripples) * glint;
+        let river_color = tint * shade + shine * 0.6 + vec3(ripples) * glint;
         color = mix(color, river_color, river.weight);
         let river_alpha = mix(mix(0.45, 0.75, murk), mix(0.85, 0.96, murk), deep);
         alpha = mix(alpha, river_alpha, river.weight);
@@ -733,15 +760,18 @@ fn fragment(
     let q = in.world_position.xz;
     let qs = q + sea.drift.xy;
     let foam_noise = value_noise(q * 0.8 + offset * 1.5) * 0.6 + value_noise(q * 2.3 - offset) * 0.4;
-    let edge = thickness + (foam_noise - 0.5) * FOAM_WIDTH;
+    let edge = thickness + (foam_noise - 0.5) * FOAM_WIDTH * 1.6;
     // Foam starts just off the waterline, so it doesn't trace the jagged cut either.
     var foam = (1.0 - smoothstep(0.0, FOAM_WIDTH, edge)) * smoothstep(0.02, 0.15, thickness) * FOAM_STRENGTH;
+    // Lace, not a drawn line: holes in it, and stretches of shore with hardly any for a while.
+    let lace = smoothstep(0.42, 0.7, value_noise(q * 2.3 - offset * 0.6) * 0.55 + value_noise(q * 6.1 + offset * 0.4) * 0.45);
+    foam *= mix(0.12, 1.0, lace) * mix(0.35, 1.1, smoothstep(0.3, 0.7, value_noise(q * 0.13 + vec2(t * 0.05, -t * 0.03))));
     // One fainter line rolling in just offshore, broken up by noise so it doesn't read as a contour.
     let wave_line = 0.5 + 0.5 * sin(thickness * 4.0 - t * 1.2);
-    let wave_mask = smoothstep(0.45, 0.75, voronoi(in.world_position.xz * 0.35 - offset, 1.0));
+    let wave_mask = smoothstep(0.45, 0.75, value_noise(in.world_position.xz * 0.6 - offset));
     let near_shore = 1.0 - smoothstep(FOAM_WIDTH, FOAM_WIDTH * 2.0, edge);
     // (Not on rivers and lakes: there's no surf rolling in.)
-    foam = max(foam, smoothstep(0.85, 1.0, wave_line) * near_shore * wave_mask * 0.4 * (1.0 - river.weight));
+    foam = max(foam, smoothstep(0.85, 1.0, wave_line) * near_shore * wave_mask * 0.4 * lace * (1.0 - river.weight));
     // Boats. All boat foam is patchy: noise thresholded by a "density" that is highest at the
     // hull and falls off sideways and with age, so the foam thins out into flecks instead of
     // ending at a hard edge. The noise is fixed in the world (only drifting with the waves).
