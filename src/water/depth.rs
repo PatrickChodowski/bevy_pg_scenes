@@ -63,11 +63,21 @@ pub struct WakeHitter {
 #[derive(Component)]
 pub struct Wakes {
     pub entities: Vec<Entity>,
+    /// Half the hull's length and half its breadth at the waterline (the model's units), when
+    /// known: else guessed from the mesh's bounds, which a yard wider than the hull, or oars, spoil.
+    pub hull: Option<Vec2>,
 }
 impl Wakes {
     pub fn new() -> Self {
         Wakes {
             entities: Vec::new(),
+            hull: None,
+        }
+    }
+    pub fn of_hull(hull: Vec2) -> Self {
+        Wakes {
+            entities: Vec::new(),
+            hull: Some(hull),
         }
     }
     pub fn add(&mut self, entity: Entity) {

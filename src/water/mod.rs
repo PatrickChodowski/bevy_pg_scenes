@@ -528,6 +528,10 @@ const TRAIL_SPACING: f32 = 2.5;
 const TRAIL_LIFE: f32 = 3.5;
 /// Speed (units/s) at which the wake is at full strength; keep equal to the shader's.
 const WAKE_FULL_SPEED: f32 = 12.0;
+/// The hull at the waterline, as shares of its mesh's half width and half length; keep equal to
+/// the shader's (water.wesl).
+const HULL_WIDTH: f32 = 0.38;
+const HULL_LENGTH: f32 = 0.85;
 
 #[derive(ShaderType, Reflect, Debug, Clone)]
 pub struct WakeUniform {
@@ -633,7 +637,7 @@ struct WakeHistory(bevy::platform::collections::HashMap<Entity, WakeState>);
 
 /// Fills the water material's wake list from the boats nearest the camera.
 fn update_wakes(
-    sources: Query<(Entity, &GlobalTransform, Option<&bevy::camera::primitives::Aabb>, Option<&InheritedVisibility>), With<crate::water::depth::Wakes>>,
+    sources: Query<(Entity, &GlobalTransform, Option<&bevy::camera::primitives::Aabb>, Option<&InheritedVisibility>, &crate::water::depth::Wakes)>,
     cameras: Query<(&GlobalTransform, &Camera, Option<&bevy::camera::RenderTarget>), With<Camera3d>>,
     water: Option<Res<WaterData>>,
     mut materials: ResMut<Assets<WaterMaterial>>,
@@ -673,7 +677,7 @@ fn update_wakes(
     // (distance to the camera, entity, item, size, level)
     let mut boats: Vec<(f32, Entity, Vec4, Vec4, Vec4)> = Vec::new();
     let mut seen = Vec::new();
-    for (entity, transform, aabb, shown) in &sources {
+    for (entity, transform, aabb, shown, wakes) in &sources {
         // (A boat hidden leaves no foam: one not yet seen had a wake on the empty sea.)
         if shown.is_some_and(|v| !v.get()) {
             continue;
@@ -688,18 +692,20 @@ fn update_wakes(
         let (mut long_rise, mut wide_axis, mut wide_rise) = (0.0, Vec2::X, 0.0);
         if let Some(aabb) = aabb {
             let half = Vec3::from(aabb.half_extents) * scale;
-            let mut axes: Vec<(f32, Vec2, f32)> = [(half.x, Vec3::X), (half.y, Vec3::Y), (half.z, Vec3::Z)]
+            // (Half its size, the way it points, its rise, its scale.)
+            let mut axes: Vec<(f32, Vec2, f32, f32)> = [(half.x, Vec3::X, scale.x), (half.y, Vec3::Y, scale.y), (half.z, Vec3::Z, scale.z)]
                 .into_iter()
-                .map(|(h, axis)| (h, rotation * axis))
-                .filter(|(_, dir)| dir.xz().length() > 0.7) // horizontal in the world
-                .map(|(h, dir)| (h, dir.xz().normalize(), dir.y / dir.xz().length()))
+                .map(|(h, axis, k)| (h, rotation * axis, k))
+                .filter(|(_, dir, _)| dir.xz().length() > 0.7) // horizontal in the world
+                .map(|(h, dir, k)| (h, dir.xz().normalize(), dir.y / dir.xz().length(), k))
                 .collect();
             axes.sort_by(|a, b| b.0.total_cmp(&a.0));
-            if let Some(&(h, dir, rise)) = axes.first() {
-                (half_len, long_axis, long_rise) = (h, dir, rise);
+            // Its own waterline, if it's told (undoing the shares the shader takes of the bounds).
+            if let Some(&(h, dir, rise, k)) = axes.first() {
+                (half_len, long_axis, long_rise) = (wakes.hull.map_or(h, |w| w.x * k / HULL_LENGTH), dir, rise);
             }
-            if let Some(&(h, dir, rise)) = axes.get(1) {
-                (half_wid, wide_axis, wide_rise) = (h, dir, rise);
+            if let Some(&(h, dir, rise, k)) = axes.get(1) {
+                (half_wid, wide_axis, wide_rise) = (wakes.hull.map_or(h, |w| w.y * k / HULL_WIDTH), dir, rise);
             }
         }
         let state = history.0.entry(entity).or_insert_with(|| WakeState { pos, dir: long_axis, ..default() });
@@ -764,7 +770,7 @@ fn update_wakes(
         if room < 2 {
             break;
         }
-        let half_wid = size.y * 0.38; // the hull at the waterline, without the oars (shader's HULL_WIDTH)
+        let half_wid = size.y * HULL_WIDTH; // the hull at the waterline, without the oars
         for (j, p) in points[points.len().saturating_sub(room)..].iter().enumerate() {
             let age = ((now - p.time) / TRAIL_LIFE).clamp(0.0, 1.0);
             uniform.trail[n] = Vec4::new(p.pos.x, p.pos.y, age, half_wid);
