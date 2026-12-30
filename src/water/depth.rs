@@ -109,7 +109,7 @@ fn spawn_wakes(
                 wakes.add(wake_entity);
             }
             "SM_Veh_Oars_01" => {}
-            "SM_Prop_Dock_01" => {
+            "props/SM_Prop_Dock_01" => {
                 // 4 poles
                 let loc = transform.translation;
                 let y_angle = -transform.rotation.to_euler(EulerRot::ZYX).1;
@@ -136,7 +136,7 @@ fn spawn_wakes(
                     wakes.add(wake_entity);
                 }
             }
-            "SM_Prop_Dock_02" => {
+            "props/SM_Prop_Dock_02" => {
                 // 2 poles
                 let loc = transform.translation;
                 let y_angle = -transform.rotation.to_euler(EulerRot::ZYX).1;
@@ -160,7 +160,7 @@ fn spawn_wakes(
                     wakes.add(wake_entity);
                 }
             }
-            "SM_Bld_BoatHouse_01" => {
+            "houses/SM_Bld_BoatHouse_01" => {
                 let wake_entity = wake_conical_frustum(
                     entity,
                     transform.translation,
