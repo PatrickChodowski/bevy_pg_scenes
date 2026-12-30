@@ -177,12 +177,12 @@ fn ripple_cells(p: vec2<f32>) -> f32 {
 /// with time since the start large, the wind turning a little slid them all across the sea, and
 /// they stopped as it settled.) Returns the tilt of the
 /// surface's slope (x, z) and how bright the ring crests are.
-const RAIN_CELL: f32 = 1.6;        // world units
+const RAIN_CELL: f32 = 1.05;       // world units
 const RAIN_RATE: f32 = 0.9;        // drop cycles per cell per second
 const RAIN_RING_MAX: f32 = 0.42;   // ring radius when it's gone (cells)
-const RAIN_RING_WIDTH: f32 = 0.08; // (cells)
+const RAIN_RING_WIDTH: f32 = 0.11; // (cells)
 const RAIN_STRETCH: f32 = 0.25;    // along the wind, in a full wind
-const RAIN_TILT: f32 = 0.3;
+const RAIN_TILT: f32 = 0.09;
 const RAIN_DENSITY: f32 = 0.5;     // share of the cells with a drop each cycle in a downpour
 
 fn rain_ripples(xz: vec2<f32>, t: f32) -> vec3<f32> {
@@ -604,9 +604,9 @@ fn noise_slope(p: vec2<f32>) -> vec2<f32> {
 /// Wind ripples: turn from the wind (radians), waves a world unit, slope, speed (units / s).
 const RIPPLES: array<vec4<f32>, 4> = array<vec4<f32>, 4>(
     vec4<f32>(0.0, 0.16, 0.085, 1.1),
-    vec4<f32>(0.75, 0.37, 0.09, 0.8),
-    vec4<f32>(-0.65, 0.85, 0.1, 0.6),
-    vec4<f32>(0.3, 1.9, 0.1, 0.45),
+    vec4<f32>(0.75, 0.37, 0.07, 0.8),
+    vec4<f32>(-0.65, 0.85, 0.05, 0.6),
+    vec4<f32>(0.3, 1.9, 0.035, 0.45),
 );
 
 /// The slope of the wind's ripples at `xz`: crests across the wind, longer than they're wide. Those
@@ -688,15 +688,15 @@ fn fragment(
         water_color += SKY_COLOR * fresnel * SKY_REFLECTION * open;
     }
 
-    // Rain rings: bend the normal (the lighting) and add a glint on their crests (added to the
+    // Rain rings: tilt the surface with the wind's ripples (a light side and a dark one: a ring of one
+    // brightness is a drawn circle, doomhalla bug report 20261229-224856), and a faint glint (added to the
     // colour after the rivers, so they show on rivers and lakes too). Faded out where a pixel
     // covers too much water for them to show without shimmering.
     var rain_glint = 0.0;
+    var rain_tilt = vec2(0.0);
     if sea.rain.x > 0.001 {
         let rings = rain_ripples(xz, t) * (1.0 - smoothstep(0.05, 0.15, footprint));
-        n = normalize(n - vec3(rings.x, 0.0, rings.y));
-        pbr_input.N = n;
-        pbr_input.world_normal = n;
+        rain_tilt = rings.xy;
         rain_glint = rings.z;
     }
 
@@ -704,13 +704,19 @@ fn fragment(
     // and glitter towards the sun. Gusts roughen it in broad patches with smoother, darker water between.
     let flowing = xz + sea.drift.xy;
     let gust = value_noise(flowing * 0.022 - vec2(t * 0.035, t * 0.012)) * 0.7 + value_noise(flowing * 0.07 - vec2(t * 0.06, 0.0)) * 0.3;
-    let tilt = ripples(flowing, t, footprint) * mix(0.55, 1.35, smoothstep(0.3, 0.7, gust)) * clamp(0.7 + 0.4 * sea.wave_scale, 0.6, 1.4);
+    let tilt = ripples(flowing, t, footprint) * mix(0.55, 1.35, smoothstep(0.3, 0.7, gust)) * clamp(0.7 + 0.4 * sea.wave_scale, 0.6, 1.4) + rain_tilt;
     let rippled = normalize(n - vec3(tilt.x, 0.0, tilt.y));
     let to_eye = normalize(pbr_input.V);
     var to_sun = normalize(SEA_LIGHT);
     if lights.n_directional_lights > 0u {
         to_sun = lights.directional_lights[0].direction_to_light;
     }
+    // (The sun's own reflection too: broken up by them, and by those too fine to draw here spread
+    // wide. Off the bare swell it was hard white streaks.)
+    pbr_input.N = rippled;
+    pbr_input.world_normal = rippled;
+    pbr_input.material.perceptual_roughness = mix(max(pbr_input.material.perceptual_roughness, 0.22), 0.5, smoothstep(0.03, 0.8, footprint));
+    pbr_input.material.reflectance *= mix(0.8, 0.3, smoothstep(0.03, 0.8, footprint));
     let lit = dot(rippled - n, to_sun);
     let sky_seen = pow(1.0 - clamp(dot(rippled, to_eye), 0.0, 1.0), 3.0);
     let toward_sun = max(dot(rippled, normalize(to_sun + to_eye)), 0.0);
@@ -735,7 +741,7 @@ fn fragment(
         alpha = mix(alpha, river_alpha, river.weight);
     }
 
-    color += vec3(rain_glint * 0.35) * HIGHLIGHT_COLOR;
+    color += vec3(rain_glint * 0.05) * HIGHLIGHT_COLOR;
 
     // Ice: flat, matte, white where it's thick (snow on it), bluish towards its edge and where
     // it's bare; no foam, no rain rings on it.
@@ -848,7 +854,12 @@ fn fragment(
         let band = 0.3 + 0.4 * moving * bow + 0.35 * lap;
         let off_hull = max(hull_dist, 0.0) / band;
         let foamy = 1.0 - size.w;
-        let hull_density = foamy * (0.45 + 0.25 * moving * bow + 0.15 * lap) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
+        let level = wakes.levels[i];
+        let waterline = level.x + along * level.y + across * level.z;
+        // (Where she's thrown clear of the water, off a crest, nothing foams: her outline was left
+        // drawn on the sea under her, doomhalla bug report 20261229-225042.)
+        let afloat = 1.0 - smoothstep(0.12, 0.45, waterline - in.world_position.y);
+        let hull_density = afloat * foamy * (0.45 + 0.25 * moving * bow + 0.15 * lap) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
         boat_total = max(boat_total, patches(fleck, hull_density) * 0.75);
         near_boat = max(near_boat, foamy * (1.0 - smoothstep(0.3, 2.0, hull_dist)));
         near_splashes = near_splashes || hull_dist < SPLASH_REACH;
@@ -857,9 +868,10 @@ fn fragment(
         let uf = clamp(along / half_len, -1.0, 1.0);
         let wf = hull_wid * pow(max(1.0 - uf * uf, 1e-3), 0.6);
         let footprint = (1.0 - smoothstep(0.92, 1.0, abs(along) / half_len)) * (1.0 - smoothstep(wf, wf + 0.2, abs(across)));
-        let level = wakes.levels[i];
-        let waterline = level.x + along * level.y + across * level.z;
-        under_hulls = max(under_hulls, footprint * (1.0 - smoothstep(-0.25, -0.05, behind_y - waterline)));
+        // (Only where the water stands over her waterline. A small boat's floor is below hers, and
+        // she had water in her: doomhalla bug report 20261229-225203.)
+        let dipped = smoothstep(0.08, 0.25, in.world_position.y - waterline);
+        under_hulls = max(under_hulls, dipped * footprint * (1.0 - smoothstep(-0.25, -0.05, behind_y - waterline)));
     }
 
     // Wakes: foam along the path each boat actually took (its trail points), so it stays where
