@@ -141,9 +141,9 @@ fn apply_snow(snow: Res<TerrainSnow>, mut layers: ResMut<TerrainLayers>, mut mat
     refresh_materials(&layers, &mut materials);
 }
 
-/// At most so many regions, and anchor points over them all.
-pub const MAX_REGIONS: usize = 8;
-pub const MAX_REGION_POINTS: usize = 32;
+/// At most so many regions, and anchor points over them all (terrain.wesl: the same).
+pub const MAX_REGIONS: usize = 12;
+pub const MAX_REGION_POINTS: usize = 64;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct TerrainLayersExtension {

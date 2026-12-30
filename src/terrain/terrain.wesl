@@ -36,8 +36,8 @@ struct TerrainParams {
     macro_variation: array<vec4<f32>, 2>,
     ground_strength: array<vec4<f32>, 2>,
     // Regions: anchor points (x, z, region, used), tints (region * 8 + layer), (points, blend).
-    region_points: array<vec4<f32>, 32>,
-    region_tints: array<vec4<f32>, 64>,
+    region_points: array<vec4<f32>, 64>,
+    region_tints: array<vec4<f32>, 96>,
     region_info: vec4<f32>,
     // Snow: (amount, latitude at z_lat, z_lat, units a degree), cold east: (dir x, z, start, span).
     snow: vec4<f32>,
@@ -45,12 +45,12 @@ struct TerrainParams {
 }
 
 const LAYERS: i32 = 8;
-const REGIONS: i32 = 8;
+const REGIONS: i32 = 12;
 
 /// How much each region is here: by the nearest anchor point of each, softly (a gaussian over
 /// the blend distance, relative to the nearest of all, so there's always a region).
-fn region_weights(xz: vec2<f32>) -> array<f32, 8> {
-    var w = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+fn region_weights(xz: vec2<f32>) -> array<f32, 12> {
+    var w = array<f32, 12>();
     let count = i32(params.region_info.x);
     if count == 0 {
         return w;
@@ -71,7 +71,7 @@ fn region_weights(xz: vec2<f32>) -> array<f32, 8> {
 }
 
 /// Layer `i`'s tint here, from the region weights.
-fn region_tint(weights: array<f32, 8>, i: i32) -> vec3<f32> {
+fn region_tint(weights: array<f32, 12>, i: i32) -> vec3<f32> {
     // (A local copy: it's indexed by a variable.)
     var w = weights;
     var sum = 0.0;
