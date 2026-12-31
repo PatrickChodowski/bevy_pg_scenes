@@ -518,6 +518,14 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
 /// The hull at the waterline, as a fraction of the boat's bounds (half width, half length).
 const HULL_WIDTH: f32 = 0.38;
 const HULL_LENGTH: f32 = 0.85;
+/// How far (along, across) (both from her middle, over 0) is outside the line touching a hull's
+/// outline (hull_wid * (1 - u^2)^0.6) at `u` of her half length; under 0 inside it.
+fn tangent_dist(along: f32, across: f32, hull_len: f32, hull_wid: f32, u: f32) -> f32 {
+    let k = 1.0 - u * u;
+    let slope = hull_wid * 1.2 * u * pow(k, -0.4) / hull_len;
+    return (across - hull_wid * pow(k, 0.6) + slope * (along - u * hull_len)) / sqrt(1.0 + slope * slope);
+}
+
 /// Water within this distance (view ray) in front of something, inside a hull's outline, is
 /// water on its deck (see on_deck).
 const DECK_THICKNESS: f32 = 1.0;
@@ -890,7 +898,13 @@ fn fragment(
         let w = hull_wid * pow(k, 0.6);
         // The outline's slope turns the sideways gap into a distance across the outline.
         let slope = min(hull_wid * 1.2 * abs(u) * pow(k, -0.4) / hull_len, 10.0);
-        let side_dist = (abs(across) - w) / sqrt(1.0 + slope * slope);
+        // (The gap to the outline's tangent there, and to those further in: the hull's within all of
+        // them, so the greatest is nearest the truth. By the steep one at her tips alone, all the
+        // water abreast of them was "at" her: a thin line of foam straight out from each end,
+        // doomhalla bug report 20261231-153416.)
+        var side_dist = max((abs(across) - w) / sqrt(1.0 + slope * slope), abs(across) - hull_wid);
+        side_dist = max(side_dist, tangent_dist(abs(along), abs(across), hull_len, hull_wid, 0.6));
+        side_dist = max(side_dist, tangent_dist(abs(along), abs(across), hull_len, hull_wid, 0.9));
         let tip_dist = length(vec2(abs(along) - hull_len, across));
         let hull_dist = select(tip_dist, min(side_dist, tip_dist), abs(along) < hull_len);
         let bow = smoothstep(-0.3, 0.6, along / hull_len) * (1.0 - smoothstep(0.85, 1.05, along / hull_len));
