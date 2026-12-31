@@ -59,11 +59,14 @@ struct Wakes {
     // Per trail point: strength (the boat's speed then, 0..1), 1 if it starts a boat's trail.
     trail_info: array<vec4<f32>, 128>,
     splash_count: u32,
-    // Splashes (oar blades entering the water, ...): world x, z, radius, age (0 new .. 1 gone).
+    // Splashes (oar blades entering the water, ...): world x, z, radius (less than 0: a ring of
+    // waves running out so far), age (0 new .. 1 gone).
     splashes: array<vec4<f32>, 64>,
     post_count: u32,
     // Things standing in the water (water/posts.rs): world x, z, radius, -.
     posts: array<vec4<f32>, 96>,
+    // Where there are splashes: least x, z, most x, z.
+    splash_box: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var<uniform> wakes: Wakes;
 
@@ -518,8 +521,14 @@ const HULL_LENGTH: f32 = 0.85;
 /// Water within this distance (view ray) in front of something, inside a hull's outline, is
 /// water on its deck (see on_deck).
 const DECK_THICKNESS: f32 = 1.0;
-/// Pixels this far (world units) from a hull look for splashes (the oars reach ~4.5 out).
-const SPLASH_REACH: f32 = 7.0;
+/// A small boat's floor is this far under her waterline at most.
+const FLOOR_LOWEST: f32 = 0.6;
+/// Over a deep bed, what's this far under the surface is still seen as well as at the bed, and
+/// this far under not at all.
+const SUNK_SEEN: f32 = 0.2;
+const SUNK_GONE: f32 = 1.5;
+/// The waves running out from a great splash: so steep, so many about the ring.
+const RING_STEEP: f32 = 0.5;
 /// Wake speed (units/s) at which the trail is at full strength.
 const WAKE_FULL_SPEED: f32 = 12.0;
 
@@ -628,6 +637,40 @@ fn ripples(xz: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
     return slope;
 }
 
+/// How far out a ring of waves (of `reach` in the end) has run.
+fn ring_at(reach: f32, age: f32) -> f32 {
+    return reach * (0.12 + 0.88 * (1.0 - (1.0 - age) * (1.0 - age)));
+}
+
+/// A ring's never quite round: its way out from the `middle` this much shorter or longer, by the way.
+fn ragged(q: vec2<f32>, middle: vec2<f32>) -> f32 {
+    let way = normalize(q - middle + vec2(1e-3, 0.0));
+    return 0.9 + 0.2 * value_noise(way * 1.7 + middle * 0.37);
+}
+
+/// The surface's tilt from the rings of waves of great splashes (a whale falling back).
+fn ring_waves(q: vec2<f32>) -> vec2<f32> {
+    var tilt = vec2(0.0);
+    if any(q < wakes.splash_box.xy) || any(q > wakes.splash_box.zw) {
+        return tilt;
+    }
+    for (var j = 0u; j < min(wakes.splash_count, 64u); j++) {
+        let sp = wakes.splashes[j];
+        if sp.z >= 0.0 {
+            continue;
+        }
+        let d = distance(q, sp.xy) * ragged(q, sp.xy);
+        let wide = -sp.z * 0.16;
+        let x = (d - ring_at(-sp.z, sp.w)) / wide;
+        if abs(x) > 2.5 || d < 0.01 {
+            continue;
+        }
+        // (Two or three waves together, the steepest in the middle, dying down as they go.)
+        tilt += (q - sp.xy) / d * sin(x * 4.5) * exp(-x * x) * (1.0 - sp.w) * RING_STEEP;
+    }
+    return tilt;
+}
+
 @fragment
 fn fragment(
     in: VertexOutput,
@@ -704,7 +747,7 @@ fn fragment(
     // and glitter towards the sun. Gusts roughen it in broad patches with smoother, darker water between.
     let flowing = xz + sea.drift.xy;
     let gust = value_noise(flowing * 0.022 - vec2(t * 0.035, t * 0.012)) * 0.7 + value_noise(flowing * 0.07 - vec2(t * 0.06, 0.0)) * 0.3;
-    let tilt = ripples(flowing, t, footprint) * mix(0.55, 1.35, smoothstep(0.3, 0.7, gust)) * clamp(0.7 + 0.4 * sea.wave_scale, 0.6, 1.4) + rain_tilt;
+    let tilt = ripples(flowing, t, footprint) * mix(0.55, 1.35, smoothstep(0.3, 0.7, gust)) * clamp(0.7 + 0.4 * sea.wave_scale, 0.6, 1.4) + rain_tilt + ring_waves(xz);
     let rippled = normalize(n - vec3(tilt.x, 0.0, tilt.y));
     let to_eye = normalize(pbr_input.V);
     var to_sun = normalize(SEA_LIGHT);
@@ -725,7 +768,14 @@ fn fragment(
     let shine = SKY_COLOR * sky_seen * RIPPLE_SKY + vec3(1.0, 0.95, 0.85) * glitter;
     let shade = clamp(1.0 + lit * RIPPLE_SHADE, 0.45, 1.9) * mix(0.9, 1.12, gust);
     var color = water_color * shade + shine;
-    var alpha = mix(SHALLOW_ALPHA, DEEP_ALPHA, deep);
+    // The height (world y) of what's behind this pixel (thickness is along the view's depth).
+    let ray = normalize(in.world_position.xyz - view.world_position);
+    let behind_y = in.world_position.y + ray.y * thickness / max(dot(ray, -view.world_from_view[2].xyz), 0.1);
+    // (Where the bed's deep, what's under the surface goes out of sight little by little as it goes
+    // down: at one share at any depth, a whale diving was seen till it went into the bed, and gone at
+    // once, doomhalla bug report 20261231-102845.)
+    let sunk = bed_deep * smoothstep(SUNK_SEEN, SUNK_GONE, in.world_position.y - behind_y);
+    var alpha = mix(mix(SHALLOW_ALPHA, DEEP_ALPHA, deep), 1.0, sunk);
 
     // Rivers and lakes: their own colour, darker where deep; the light pattern drifting
     // downstream (still on lakes), fainter on murky water; murkier water shows less of its bed.
@@ -817,11 +867,6 @@ fn fragment(
     // shore or cut as water on the deck, or the hull showed through it as a pale patch (doomhalla
     // bug report 20261220-152650).
     var under_hulls = 0.0;
-    // The height (world y) of what's behind this pixel (thickness is along the view's depth).
-    let ray = normalize(in.world_position.xyz - view.world_position);
-    let behind_y = in.world_position.y + ray.y * thickness / max(dot(ray, -view.world_from_view[2].xyz), 0.1);
-    // Splashes only happen next to boats (oars): only pixels near one look at them.
-    var near_splashes = false;
     for (var i = 0u; i < min(wakes.count, 16u); i++) {
         let item = wakes.items[i];
         let size = wakes.sizes[i];
@@ -862,8 +907,10 @@ fn fragment(
         let hull_density = afloat * foamy * (0.45 + 0.25 * moving * bow + 0.15 * lap) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
         boat_total = max(boat_total, patches(fleck, hull_density) * 0.75);
         near_boat = max(near_boat, foamy * (1.0 - smoothstep(0.3, 2.0, hull_dist)));
-        near_splashes = near_splashes || hull_dist < SPLASH_REACH;
-        inside_hulls = max(inside_hulls, 1.0 - smoothstep(-0.3, -0.1, hull_dist));
+        // (Her deck, no lower under her waterline than a small boat's floor: a sandy sea floor
+        // showed beside her where she rode up off a trough, doomhalla bug report 20261231-102805.)
+        let decked = smoothstep(-FLOOR_LOWEST - 0.3, -FLOOR_LOWEST, behind_y - waterline);
+        inside_hulls = max(inside_hulls, decked * (1.0 - smoothstep(-0.3, -0.1, hull_dist)));
         // The whole hull's outline here (to its tips, which the waterline's leaves out).
         let uf = clamp(along / half_len, -1.0, 1.0);
         let wf = hull_wid * pow(max(1.0 - uf * uf, 1e-3), 0.6);
@@ -900,17 +947,26 @@ fn fragment(
         boat_total = max(boat_total, max(patches(fleck, core), patches(fleck, arm) * 0.7) * 0.6);
     }
     // Splashes: a patch of foam that spreads a little and dissolves (patchy, like the wakes).
-    if near_splashes {
+    // (Only pixels where there are some look at them: splash_box.)
+    if all(q >= wakes.splash_box.xy) && all(q <= wakes.splash_box.zw) {
         for (var j = 0u; j < min(wakes.splash_count, 64u); j++) {
             let sp = wakes.splashes[j];
             let d = distance(q, sp.xy);
+            if sp.z < 0.0 {
+                // (Froth on a ring's first wave.)
+                let out = (d * ragged(q, sp.xy) - ring_at(-sp.z, sp.w)) / (-sp.z * 0.1);
+                let froth = 0.65 * (1.0 - sp.w) * (1.0 - sp.w) * exp(-out * out);
+                boat_total = max(boat_total, patches(fleck, froth) * 0.75);
+                continue;
+            }
             let r = sp.z * (0.7 + 0.5 * sp.w);
             if d > r * 2.0 {
                 continue;
             }
             let life = 1.0 - sp.w;
             let x = d / r;
-            let density = 0.55 * life * sqrt(life) * exp(-x * x * 1.5);
+            // (A great one's churned white, an oar's a fleck.)
+            let density = mix(0.55, 1.1, smoothstep(0.8, 2.5, sp.z)) * life * sqrt(life) * exp(-x * x * 1.5);
             boat_total = max(boat_total, patches(fleck, density) * 0.7);
         }
     }

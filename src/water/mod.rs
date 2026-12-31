@@ -555,6 +555,8 @@ pub struct WakeUniform {
     pub post_count: u32,
     /// Things standing in the water ([`posts::WaterPosts`]): world x, z, radius, -.
     pub posts: [Vec4; MAX_POSTS],
+    /// Where there are splashes: least x, z, most x, z (only the water in it looks at them).
+    pub splash_box: Vec4,
 }
 
 /// How many things standing in the water show foam about them at once (the nearest to the camera),
@@ -577,8 +579,8 @@ impl Default for HullFoam {
 pub const MAX_SPLASHES: usize = 64;
 
 /// Short-lived foam on the water: oar blades entering it, things falling in. Add them with
-/// [`WaterSplashes::add`]; they age and go by themselves. Only shown near boats (the shader looks
-/// for them within a few units of a hull).
+/// [`WaterSplashes::add`], and the waves running out from a great one with
+/// [`WaterSplashes::ring`]; they age and go by themselves.
 #[derive(Resource, Default)]
 pub struct WaterSplashes(Vec<Splash>);
 
@@ -594,6 +596,24 @@ impl WaterSplashes {
     /// A splash at world `pos` (x, z), `radius` units across at first, lasting `life` seconds.
     pub fn add(&mut self, pos: Vec2, radius: f32, life: f32) {
         self.0.push(Splash { pos, radius, age: 0.0, life: life.max(0.05) });
+    }
+
+    /// A ring of waves from world `pos` (x, z), running `reach` units out in `life` seconds.
+    pub fn ring(&mut self, pos: Vec2, reach: f32, life: f32) {
+        self.0.push(Splash { pos, radius: -reach, age: 0.0, life: life.max(0.05) });
+    }
+}
+
+/// No splashes anywhere: least above most.
+const NO_BOX: Vec4 = Vec4::new(1.0, 1.0, -1.0, -1.0);
+
+impl Splash {
+    /// All it touches: least x, z, most x, z. (A patch is drawn to twice its radius, 1.2 as wide
+    /// at the end; a ring's waves to 0.4 past it: water.wesl.)
+    fn bounds(&self) -> Vec4 {
+        let r = if self.radius < 0.0 { -self.radius * 1.4 } else { self.radius * 2.4 };
+        let (least, most) = (self.pos - r, self.pos + r);
+        Vec4::new(least.x, least.y, most.x, most.y)
     }
 }
 
@@ -611,6 +631,7 @@ impl Default for WakeUniform {
             splashes: [Vec4::ZERO; MAX_SPLASHES],
             post_count: 0,
             posts: [Vec4::ZERO; MAX_POSTS],
+            splash_box: NO_BOX,
         }
     }
 }
@@ -791,6 +812,13 @@ fn update_wakes(
     for (k, s) in shown.iter().take(MAX_SPLASHES).enumerate() {
         uniform.splashes[k] = Vec4::new(s.pos.x, s.pos.y, s.radius, s.age / s.life);
         uniform.splash_count = k as u32 + 1;
+        let b = s.bounds();
+        uniform.splash_box = if k == 0 {
+            b
+        } else {
+            let (least, most) = (uniform.splash_box.min(b), uniform.splash_box.max(b));
+            Vec4::new(least.x, least.y, most.z, most.w)
+        };
     }
     // Things standing in the water: the nearest the middle of the view.
     if foam.0 {
