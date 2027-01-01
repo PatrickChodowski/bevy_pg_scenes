@@ -561,6 +561,8 @@ const FOAM_STRENGTH: f32 = 0.45;
 const DEEP_ALPHA: f32 = 0.97;
 /// Width of the foam band at the shore (world units of thickness).
 const FOAM_WIDTH: f32 = 0.45;
+/// The line rolling in just offshore is gone this far from the land (from, to; world units).
+const LINE_OFF: vec2<f32> = vec2<f32>(4.0, 9.0);
 
 fn rotate2d(theta: f32) -> mat2x2<f32> {
     let c = cos(theta);
@@ -831,11 +833,18 @@ fn fragment(
     let lace = smoothstep(0.42, 0.7, value_noise(q * 2.3 - offset * 0.6) * 0.55 + value_noise(q * 6.1 + offset * 0.4) * 0.45);
     foam *= mix(0.12, 1.0, lace) * mix(0.35, 1.1, smoothstep(0.3, 0.7, value_noise(q * 0.13 + vec2(t * 0.05, -t * 0.03))));
     // One fainter line rolling in just offshore, broken up by noise so it doesn't read as a contour.
-    let wave_line = 0.5 + 0.5 * sin(thickness * 4.0 - t * 1.2);
+    // (By the land only, and each stretch of shore in its own time: over a flat shallow bed all the
+    // water's as thin, and a whole sheet of sea foamed at once every five seconds, doomhalla bug
+    // report 20261231-195942.)
+    var by_land = 1.0;
+    if sea.enabled > 0.5 {
+        by_land = 1.0 - smoothstep(LINE_OFF.x, LINE_OFF.y, sea_field(q).x);
+    }
+    let wave_line = 0.5 + 0.5 * sin(thickness * 4.0 - t * 1.2 + value_noise(q * 0.06) * 12.0);
     let wave_mask = smoothstep(0.45, 0.75, value_noise(in.world_position.xz * 0.6 - offset));
     let near_shore = 1.0 - smoothstep(FOAM_WIDTH, FOAM_WIDTH * 2.0, edge);
     // (Not on rivers and lakes: there's no surf rolling in.)
-    foam = max(foam, smoothstep(0.85, 1.0, wave_line) * near_shore * wave_mask * 0.4 * lace * (1.0 - river.weight));
+    foam = max(foam, smoothstep(0.85, 1.0, wave_line) * by_land * near_shore * wave_mask * 0.4 * lace * (1.0 - river.weight));
     // Boats. All boat foam is patchy: noise thresholded by a "density" that is highest at the
     // hull and falls off sideways and with age, so the foam thins out into flecks instead of
     // ending at a hard edge. The noise is fixed in the world (only drifting with the waves).
