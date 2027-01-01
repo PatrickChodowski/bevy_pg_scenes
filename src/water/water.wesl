@@ -52,12 +52,15 @@ struct Wakes {
     count: u32,
     items: array<vec4<f32>, 16>, // world x, z, forward x, z
     sizes: array<vec4<f32>, 16>, // hull half length, half width, speed, 1 for no foam
-    levels: array<vec4<f32>, 16>, // waterline height at the centre, its rise forward, to the side, -
-    trail_count: u32,
-    // Wake trails, oldest point first per boat: world x, z, age (0 new .. 1 gone), hull half width.
-    trail: array<vec4<f32>, 128>,
-    // Per trail point: strength (the boat's speed then, 0..1), 1 if it starts a boat's trail.
-    trail_info: array<vec4<f32>, 128>,
+    // Per boat: where its trail's seen: least x, z, most x, z; and which of the points are its: from,
+    // to (before), -, -.
+    trail_boxes: array<vec4<f32>, 16>,
+    trail_runs: array<vec4<u32>, 16>,
+    // Wake trails, oldest point first per boat, the last at its bow now: world x, z, age (0 new .. 1
+    // gone), how far its bow wave's run since the bow was there (units the boat went).
+    trail: array<vec4<f32>, 256>,
+    // Per trail point: the way the boat went there (x, z), its strength (its speed then, 0..1), -.
+    trail_info: array<vec4<f32>, 256>,
     splash_count: u32,
     // Splashes (oar blades entering the water, ...): world x, z, radius (less than 0: a ring of
     // waves running out so far), age (0 new .. 1 gone).
@@ -94,8 +97,11 @@ struct Sea {
     ice_state: vec4<f32>,
     // A cold place of its own (SeaIce::patch): x, z, radius, cold (0: none).
     ice_patch: vec4<f32>,
-    // How far the sea has flowed by (SeaDrift): x, z, -, -. The waves are as at xz + drift.
+    // How far the sea has flowed by (SeaDrift): x, z (the waves are as at xz + drift), -, -.
     drift: vec4<f32>,
+    // Waves thrown up by ships, two each (water/mod.rs ThrownWaves): x, z, how far out the crest is,
+    // height (0: no more of them); the way they go x, z, cos of how far either side, width.
+    thrown: array<vec4<f32>, 24>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var open_sea: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var open_sea_sampler: sampler;
@@ -497,6 +503,7 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
         world = vec4(world.xyz + offset, 1.0);
         normal = wave.normal;
     }
+    world.y += thrown_waves(world.xz).z;
     out.world_position = world;
     out.world_normal = normal;
     out.position = position_world_to_clip(world.xyz);
@@ -518,19 +525,6 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
 /// The hull at the waterline, as a fraction of the boat's bounds (half width, half length).
 const HULL_WIDTH: f32 = 0.38;
 const HULL_LENGTH: f32 = 0.85;
-/// How far (along, across) (both from her middle, over 0) is outside the line touching a hull's
-/// outline (hull_wid * (1 - u^2)^0.6) at `u` of her half length; under 0 inside it.
-fn tangent_dist(along: f32, across: f32, hull_len: f32, hull_wid: f32, u: f32) -> f32 {
-    let k = 1.0 - u * u;
-    let slope = hull_wid * 1.2 * u * pow(k, -0.4) / hull_len;
-    return (across - hull_wid * pow(k, 0.6) + slope * (along - u * hull_len)) / sqrt(1.0 + slope * slope);
-}
-
-/// Water within this distance (view ray) in front of something, inside a hull's outline, is
-/// water on its deck (see on_deck).
-const DECK_THICKNESS: f32 = 1.0;
-/// A small boat's floor is this far under her waterline at most.
-const FLOOR_LOWEST: f32 = 0.6;
 /// Over a deep bed, what's this far under the surface is still seen as well as at the bed, and
 /// this far under not at all.
 const SUNK_SEEN: f32 = 0.2;
@@ -681,6 +675,127 @@ fn ring_waves(q: vec2<f32>) -> vec2<f32> {
     return tilt;
 }
 
+/// Thrown waves: as waves.rs.
+const THROWN_TROUGH: f32 = 1.5;
+const THROWN_SHORE: vec2<f32> = vec2(0.65, 14.0);
+const THROWN_INLAND: f32 = 0.15;
+
+/// The waves ships have thrown up at `q` (waves.rs Sea::thrown): their slope (x, z), how high, and how
+/// near their crests it is, by how high those are (the foam on them).
+fn thrown_waves(q: vec2<f32>) -> vec4<f32> {
+    var sum = vec4(0.0);
+    if sea.thrown[0].w <= 0.0 || sea.enabled < 0.5 {
+        return sum;
+    }
+    for (var i = 0u; i < 24u; i += 2u) {
+        let a = sea.thrown[i];
+        if a.w <= 0.0 {
+            break;
+        }
+        let b = sea.thrown[i + 1u];
+        let to = q - a.xy;
+        let d = length(to);
+        let x = (d - a.z) / b.w;
+        if abs(x) >= 2.5 {
+            continue;
+        }
+        let out = to / max(d, 0.01);
+        var side = 1.0;
+        if b.z > -1.0 {
+            side = smoothstep(b.z, b.z + (1.0 - b.z) * 0.6, dot(out, b.xy));
+        }
+        let h = a.w * side * exp(-x * x);
+        let c = cos(THROWN_TROUGH * x);
+        let slope = -h * (2.0 * x * c + THROWN_TROUGH * sin(THROWN_TROUGH * x)) / b.w;
+        let y = (x - 0.15) * 2.2;
+        sum += vec4(out * slope, h * c, 0.0);
+        sum.w = max(sum.w, a.w * side * exp(-y * y));
+    }
+    let near = smoothstep(0.0, THROWN_SHORE.y, sea_field(q).x);
+    return sum * mix(THROWN_SHORE.x, 1.0, near) * smoothstep(0.0, THROWN_INLAND, sea_mean_depth(q));
+}
+
+/// The waves a hull leaves: from her bow out to each side, in a V behind it (Kelvin's, 19.5 degrees):
+/// so far out for each unit she's gone on...
+const BOW_SPREAD: f32 = 0.35;
+/// ... so steep, a crest every so many units.
+const BOW_STEEP: f32 = 0.36;
+const BOW_CREST: f32 = 1.5;
+/// ... its foam gone by about so many of her half lengths on.
+const BOW_BREAKS: f32 = 2.2;
+
+/// What the boats' ways through the water have left at a spot: the tilt of the surface, how thick
+/// the foam is churned up (behind the stern; along the bow waves).
+struct Wake {
+    tilt: vec2<f32>,
+    churned: f32,
+    thrown: f32,
+}
+
+/// The wakes at `q`, along the paths the boats took (their trail points). Each stretch of the bow
+/// waves runs out from where the bow was, whatever the boat's done since: in a turn they stay as
+/// they were laid, and don't swing round with it (doomhalla, 2027-01-01).
+fn trails(q: vec2<f32>) -> Wake {
+    var wake = Wake(vec2(0.0), 0.0, 0.0);
+    for (var i = 0u; i < min(wakes.count, 16u); i++) {
+        let seen = wakes.trail_boxes[i];
+        if any(q < seen.xy) || any(q > seen.zw) {
+            continue;
+        }
+        let hull_len = max(wakes.sizes[i].x, 0.5) * HULL_LENGTH;
+        let hull_wid = max(wakes.sizes[i].y * HULL_WIDTH, 0.3);
+        for (var j = wakes.trail_runs[i].x + 1u; j < min(wakes.trail_runs[i].y, 256u); j++) {
+            let a = wakes.trail[j - 1u];
+            let b = wakes.trail[j];
+            let ia = wakes.trail_info[j - 1u];
+            let ib = wakes.trail_info[j];
+            // (A new wake starts there: after a stop, or swung round.)
+            if ib.w > 0.5 {
+                continue;
+            }
+            // Between the lines across the way at either end, which the stretches before and after
+            // share: no gaps between them, however it turns.
+            let da = dot(q - a.xy, ia.xy);
+            let db = dot(q - b.xy, ib.xy);
+            if da < 0.0 || db >= 0.0 {
+                continue;
+            }
+            let t = da / max(da - db, 1e-4);
+            let strength = mix(ia.z, ib.z, t);
+            if strength < 0.01 {
+                continue;
+            }
+            let way = normalize(mix(ia.xy, ib.xy, t));
+            let across = dot(q - mix(a.xy, b.xy, t), vec2(-way.y, way.x));
+            let age = mix(a.z, b.z, t);
+            let gone = mix(a.w, b.w, t);
+            let life = 1.0 - age;
+            // The bow waves: two or three crests, the outer the steepest, wider as they run out.
+            let out = abs(across) - 0.15 - gone * BOW_SPREAD;
+            let wide = 0.5 + gone * 0.05;
+            let x = out / wide;
+            if x < 3.0 && x > -3.0 {
+                let starts = smoothstep(0.0, 1.0, gone);
+                let outward = normalize(vec2(-way.y, way.x) * sign(across) + way * BOW_SPREAD);
+                wake.tilt += outward * sin(out * TAU / BOW_CREST) * exp(-x * x * 0.5) * starts * life * sqrt(life) * strength * BOW_STEEP;
+                // (A curl of foam on the first.)
+                let y = out / (0.22 + min(gone, 20.0) * 0.045);
+                // (It breaks by her bow only; further out the wave runs on without it: foam all the
+                // way along both was two chalk lines, doomhalla bug report 20270101-221710.)
+                let breaks = exp(-pow(gone / (hull_len * BOW_BREAKS), 2.0));
+                wake.thrown = max(wake.thrown, 0.62 * strength * smoothstep(0.0, 0.8, gone) * breaks * exp(-y * y));
+            }
+            // Churned water behind the stern, widening and thinning out.
+            let w = abs(across) / (hull_wid * (0.8 + 2.6 * age));
+            if w < 2.5 {
+                let astern = smoothstep(1.5, 2.0, gone / hull_len);
+                wake.churned = max(wake.churned, 0.5 * strength * astern * exp(-w * w * 2.0) * life * life);
+            }
+        }
+    }
+    return wake;
+}
+
 @fragment
 fn fragment(
     in: VertexOutput,
@@ -754,10 +869,12 @@ fn fragment(
     }
 
     // The wind's ripples tilt the surface: their faces take the light, show more or less of the sky,
-    // and glitter towards the sun. Gusts roughen it in broad patches with smoother, darker water between.
+    // and glitter towards the sun. The wind roughens it in broad patches with smoother, darker water between.
     let flowing = xz + sea.drift.xy;
-    let gust = value_noise(flowing * 0.022 - vec2(t * 0.035, t * 0.012)) * 0.7 + value_noise(flowing * 0.07 - vec2(t * 0.06, 0.0)) * 0.3;
-    let tilt = ripples(flowing, t, footprint) * mix(0.55, 1.35, smoothstep(0.3, 0.7, gust)) * clamp(0.7 + 0.4 * sea.wave_scale, 0.6, 1.4) + rain_tilt + ring_waves(xz);
+    let ruffled = value_noise(flowing * 0.022 - vec2(t * 0.035, t * 0.012)) * 0.7 + value_noise(flowing * 0.07 - vec2(t * 0.06, 0.0)) * 0.3;
+    let wake = trails(xz);
+    let swash = thrown_waves(xz);
+    let tilt = ripples(flowing, t, footprint) * mix(0.55, 1.35, smoothstep(0.3, 0.7, ruffled)) * clamp(0.7 + 0.4 * sea.wave_scale, 0.6, 1.4) + rain_tilt + ring_waves(xz) + wake.tilt + swash.xy;
     let rippled = normalize(n - vec3(tilt.x, 0.0, tilt.y));
     let to_eye = normalize(pbr_input.V);
     var to_sun = normalize(SEA_LIGHT);
@@ -776,7 +893,7 @@ fn fragment(
     let glitter = pow(toward_sun, 32.0) * 0.012 + pow(toward_sun, 300.0) * 0.16;
     // (How much of all that: `shine`, for rivers less.)
     let shine = SKY_COLOR * sky_seen * RIPPLE_SKY + vec3(1.0, 0.95, 0.85) * glitter;
-    let shade = clamp(1.0 + lit * RIPPLE_SHADE, 0.45, 1.9) * mix(0.9, 1.12, gust);
+    let shade = clamp(1.0 + lit * RIPPLE_SHADE, 0.45, 1.9) * mix(0.9, 1.12, ruffled);
     var color = water_color * shade + shine;
     // The height (world y) of what's behind this pixel (thickness is along the view's depth).
     let ray = normalize(in.world_position.xyz - view.world_position);
@@ -874,101 +991,19 @@ fn fragment(
     // which would otherwise make solid shore foam at the tips.
     var boat_total = 0.0;
     var near_boat = 0.0;
-    // 0 where water inside a hull's waterline outline lies on the deck: when a crest runs up
-    // higher than the boat (heading into the waves). Only there: what's right behind it is the
-    // deck (thin water). Where the seabed is behind it instead, it's water seen under a hull
-    // that's riding up on a wave, and must stay, or the sand shows through.
-    var inside_hulls = 0.0;
-    // 1 where what's behind the water, inside a hull's outline, is that hull below its waterline
-    // (the bow dipped into a crest): the water stays as it is there, not faded as thin water at a
-    // shore or cut as water on the deck, or the hull showed through it as a pale patch (doomhalla
-    // bug report 20261220-152650).
-    var under_hulls = 0.0;
     for (var i = 0u; i < min(wakes.count, 16u); i++) {
-        let item = wakes.items[i];
+        let fwd = normalize(wakes.items[i].zw);
+        let d = q - wakes.items[i].xy;
         let size = wakes.sizes[i];
-        let fwd = normalize(item.zw);
-        let side = vec2(-fwd.y, fwd.x);
-        let d = q - item.xy;
-        let along = dot(d, fwd);
-        let across = dot(d, side);
-        let half_len = max(size.x, 0.5);
-        // The hull at the waterline, from the mesh bounds: narrower (the bounds include the oars)
-        // and shorter (the curled stem and stern posts overhang the water).
-        let hull_wid = max(size.y * HULL_WIDTH, 0.3);
-        let hull_len = half_len * HULL_LENGTH;
-        let moving = clamp(size.z / WAKE_FULL_SPEED, 0.0, 1.0);
-
-        // Along the hull: the distance (world units) from the hull's outline seen from above, a
-        // pointed lens: half width hull_wid * (1 - u^2)^0.6 at u = along / hull_len. At rest a
-        // little lapping foam; under way a little more along the front half (the bow wave).
-        let u = clamp(along / hull_len, -1.0, 1.0);
-        let k = max(1.0 - u * u, 1e-3);
-        let w = hull_wid * pow(k, 0.6);
-        // The outline's slope turns the sideways gap into a distance across the outline.
-        let slope = min(hull_wid * 1.2 * abs(u) * pow(k, -0.4) / hull_len, 10.0);
-        // (The gap to the outline's tangent there, and to those further in: the hull's within all of
-        // them, so the greatest is nearest the truth. By the steep one at her tips alone, all the
-        // water abreast of them was "at" her: a thin line of foam straight out from each end,
-        // doomhalla bug report 20261231-153416.)
-        var side_dist = max((abs(across) - w) / sqrt(1.0 + slope * slope), abs(across) - hull_wid);
-        side_dist = max(side_dist, tangent_dist(abs(along), abs(across), hull_len, hull_wid, 0.6));
-        side_dist = max(side_dist, tangent_dist(abs(along), abs(across), hull_len, hull_wid, 0.9));
-        let tip_dist = length(vec2(abs(along) - hull_len, across));
-        let hull_dist = select(tip_dist, min(side_dist, tip_dist), abs(along) < hull_len);
-        let bow = smoothstep(-0.3, 0.6, along / hull_len) * (1.0 - smoothstep(0.85, 1.05, along / hull_len));
-        // Lying still, the waves lap at her: the foam comes and goes, and runs along her sides.
-        let lap = (0.5 + 0.5 * sin(t * 1.4 + along * 0.5 + f32(i) * 1.7)) * (1.0 - moving);
-        let band = 0.3 + 0.4 * moving * bow + 0.35 * lap;
-        let off_hull = max(hull_dist, 0.0) / band;
-        let foamy = 1.0 - size.w;
-        let level = wakes.levels[i];
-        let waterline = level.x + along * level.y + across * level.z;
-        // (Where she's thrown clear of the water, off a crest, nothing foams: her outline was left
-        // drawn on the sea under her, doomhalla bug report 20261229-225042.)
-        let afloat = 1.0 - smoothstep(0.12, 0.45, waterline - in.world_position.y);
-        let hull_density = afloat * foamy * (0.45 + 0.25 * moving * bow + 0.15 * lap) * smoothstep(-0.3, 0.0, hull_dist) * exp(-off_hull * off_hull);
-        boat_total = max(boat_total, patches(fleck, hull_density) * 0.75);
-        near_boat = max(near_boat, foamy * (1.0 - smoothstep(0.3, 2.0, hull_dist)));
-        // (Her deck, no lower under her waterline than a small boat's floor: a sandy sea floor
-        // showed beside her where she rode up off a trough, doomhalla bug report 20261231-102805.)
-        let decked = smoothstep(-FLOOR_LOWEST - 0.3, -FLOOR_LOWEST, behind_y - waterline);
-        inside_hulls = max(inside_hulls, decked * (1.0 - smoothstep(-0.3, -0.1, hull_dist)));
-        // The whole hull's outline here (to its tips, which the waterline's leaves out).
-        let uf = clamp(along / half_len, -1.0, 1.0);
-        let wf = hull_wid * pow(max(1.0 - uf * uf, 1e-3), 0.6);
-        let footprint = (1.0 - smoothstep(0.92, 1.0, abs(along) / half_len)) * (1.0 - smoothstep(wf, wf + 0.2, abs(across)));
-        // (Only where the water stands over her waterline. A small boat's floor is below hers, and
-        // she had water in her: doomhalla bug report 20261229-225203.)
-        let dipped = smoothstep(0.08, 0.25, in.world_position.y - waterline);
-        under_hulls = max(under_hulls, dipped * footprint * (1.0 - smoothstep(-0.25, -0.05, behind_y - waterline)));
+        let past = max(abs(dot(d, fwd)) - max(size.x, 0.5) * HULL_LENGTH * 0.8, 0.0);
+        let off = length(vec2(past, dot(d, vec2(-fwd.y, fwd.x)))) - max(size.y * HULL_WIDTH, 0.3);
+        near_boat = max(near_boat, (1.0 - size.w) * (1.0 - smoothstep(0.3, 2.0, off)));
     }
 
-    // Wakes: foam along the path each boat actually took (its trail points), so it stays where
-    // the boat was when it turns. Churned water in the middle that widens and thins with age,
-    // and a faint line at each edge spreading outward (the bow waves).
-    for (var j = 1u; j < min(wakes.trail_count, 128u); j++) {
-        if wakes.trail_info[j].y > 0.5 {
-            continue; // first point of another boat's trail: no segment to the previous one
-        }
-        let a = wakes.trail[j - 1u];
-        let b = wakes.trail[j];
-        let ab = b.xy - a.xy;
-        let t = clamp(dot(q - a.xy, ab) / max(dot(ab, ab), 1e-4), 0.0, 1.0);
-        let dist = length(q - (a.xy + ab * t));
-        let age = mix(a.z, b.z, t);
-        let width = b.w * (0.8 + 2.5 * age);
-        if dist > width * 1.6 + 2.0 {
-            continue;
-        }
-        let strength = mix(wakes.trail_info[j - 1u].x, wakes.trail_info[j].x, t);
-        let life = 1.0 - age;
-        let x = dist / width;
-        let core = 0.45 * strength * exp(-x * x * 2.0) * life * life;
-        let edge = (dist - width * 1.3) / (0.3 + age * 1.2);
-        let arm = 0.3 * strength * exp(-edge * edge) * life;
-        boat_total = max(boat_total, max(patches(fleck, core), patches(fleck, arm) * 0.7) * 0.6);
-    }
+    // Wakes: the foam along the boats' paths (trails).
+    // (And on the crests of the waves they throw up.)
+    boat_total = max(boat_total, patches(fleck, min(swash.w * 0.95, 0.8)) * 0.75);
+    boat_total = max(boat_total, max(patches(fleck, wake.churned) * 0.65, patches(fleck, wake.thrown) * 0.7));
     // Splashes: a patch of foam that spreads a little and dissolves (patchy, like the wakes).
     // (Only pixels where there are some look at them: splash_box.)
     if all(q >= wakes.splash_box.xy) && all(q <= wakes.splash_box.zw) {
@@ -1011,8 +1046,9 @@ fn fragment(
 
     color = mix(color, FOAM_COLOR, foam);
     alpha = max(alpha, foam);
-    let on_deck = inside_hulls * (1.0 - smoothstep(DECK_THICKNESS, DECK_THICKNESS * 1.8, thickness)) * (1.0 - under_hulls);
-    alpha *= mix(smoothstep(0.0, SHORE_FADE, thickness), 1.0, under_hulls) * (1.0 - on_deck);
+    // (Soft at a shore. Over a deep bed, whatever it meets, a hull's side, is under it at once: faded,
+    // she showed through it pale. Her inside's kept dry by her lid: lid.rs.)
+    alpha *= mix(smoothstep(0.0, SHORE_FADE, thickness), 1.0, bed_deep);
 
     pbr_input.material.base_color = vec4<f32>(color, alpha);
 

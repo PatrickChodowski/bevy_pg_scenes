@@ -11,6 +11,7 @@ use libm::sinf;
 use bevy_pg_core::prelude::{EditorAsset, WaterChunk};
 
 pub mod depth;
+pub mod lid;
 pub mod open_sea;
 pub mod posts;
 pub mod rivers;
@@ -35,13 +36,15 @@ impl Plugin for WaterPlugin {
         })
         // .add_systems(Update, animate_water.run_if(in_state(GameState::Play)))
         .add_plugins(WaterdepthPlugin)
+        .add_plugins(lid::LidPlugin)
         .add_plugins(OpenSeaPlugin)
         .add_plugins(rivers::RiverWaterPlugin)
         .add_plugins(posts::plugin)
         .add_systems(PostUpdate, update_water_chunk_data)
         .init_resource::<SeaIce>()
         .init_resource::<SeaDrift>()
-        .add_systems(Update, (follow_wind, apply_ice, track_streaming_focus, apply_drift))
+        .add_systems(Update, (follow_wind, apply_ice, track_streaming_focus, apply_drift, run_thrown))
+        .init_resource::<ThrownWaves>()
         .add_systems(Startup, setup_water_material)
         // After transforms are final, and before the asset events are flushed: a material change made
         // after that flush only reaches the renderer next frame, so the hull foam lagged the boat.
@@ -279,9 +282,121 @@ pub struct SeaUniform {
     pub ice_state: Vec4,
     /// A cold place of its own (`SeaIce::patch`): x, z, radius, cold (0: none).
     pub ice_patch: Vec4,
-    /// How far the sea has flowed by ([`SeaDrift`]): x, z (world units), -, -. The waves and
-    /// their look are drawn as at `xz + drift` (the land, depth and ice where they are).
+    /// How far the sea has flowed by ([`SeaDrift`]): x, z (world units). The waves and
+    /// their look are drawn as at `xz + drift` (the land, depth and ice where they are). -, -.
     pub drift: Vec4,
+    /// Waves thrown up ([`ThrownWaves`]), two each: where from (x, z), how far out the crest is, how
+    /// high; then the way they go (x, z), the cosine of how far either side of it (-1: all round),
+    /// how wide the crest is. Height 0: none (and none after it).
+    pub thrown: [Vec4; MAX_THROWN * 2],
+}
+
+/// How many thrown waves there are at once.
+pub const MAX_THROWN: usize = 12;
+
+/// Waves thrown up by something in the water: a ship turning hard, or coming down on it. The surface
+/// really rises, and boats ride it ([`waves::Sea::height`]).
+#[derive(Resource, Default)]
+pub struct ThrownWaves {
+    waves: Vec<(u32, ThrownWave, f32)>,
+    next:  u32,
+}
+
+/// A thrown wave's crest now.
+#[derive(Clone, Copy, Debug)]
+pub struct Crest {
+    /// Which wave.
+    pub id:     u32,
+    pub wave:   ThrownWave,
+    /// So far out, so high (world units; towards the middle of its way).
+    pub out:    f32,
+    pub height: f32,
+}
+
+impl Crest {
+    /// How much of its height it has going `dir` (a unit).
+    pub fn towards(&self, dir: Vec2) -> f32 {
+        let b = self.wave.uniform(0.0)[1];
+        thrown_side(b.z, dir.dot(b.xy()))
+    }
+}
+
+/// water.wesl's `side`: a wave's share of its height, `along` the cosine off the middle of its way.
+fn thrown_side(cos: f32, along: f32) -> f32 {
+    if cos <= -1.0 {
+        return 1.0;
+    }
+    let t = ((along - cos) / ((1.0 - cos) * 0.6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThrownWave {
+    pub at:     Vec2,
+    /// The way it goes (a unit), and how far either side of it (radians); None: all round.
+    pub way:    Option<(Vec2, f32)>,
+    /// How high at first (world units), and how wide its crest.
+    pub height: f32,
+    pub width:  f32,
+    /// From so far out to so far (world units), in so long (s).
+    pub from:   f32,
+    pub reach:  f32,
+    pub life:   f32,
+}
+
+impl ThrownWaves {
+    pub fn throw(&mut self, wave: ThrownWave) {
+        // (Full: the oldest goes.)
+        if self.waves.len() >= MAX_THROWN {
+            self.waves.remove(0);
+        }
+        self.next = self.next.wrapping_add(1);
+        self.waves.push((self.next, wave, 0.0));
+    }
+
+    /// Their crests now.
+    pub fn crests(&self) -> impl Iterator<Item = Crest> + '_ {
+        self.waves.iter().map(|&(id, wave, age)| {
+            let a = wave.uniform(age)[0];
+            Crest { id, wave, out: a.z, height: a.w }
+        })
+    }
+}
+
+impl ThrownWave {
+    /// As the shader has it, `age` s old: quick at first, rising up out of the water, dying down.
+    fn uniform(&self, age: f32) -> [Vec4; 2] {
+        let u = (age / self.life).clamp(0.0, 1.0);
+        let out = self.from + (self.reach - self.from) * (1.0 - (1.0 - u) * (1.0 - u));
+        let rises = (age / THROWN_RISES).min(1.0);
+        let high = self.height * rises * (1.0 - u).powf(1.4);
+        let (way, cos) = self.way.map_or((Vec2::X, -1.0), |(w, side)| (w, side.cos().max(-0.99)));
+        [Vec4::new(self.at.x, self.at.y, out, high.max(1e-4)), Vec4::new(way.x, way.y, cos, self.width * (1.0 + 0.6 * u))]
+    }
+}
+
+/// A thrown wave's up in so long (s).
+const THROWN_RISES: f32 = 0.25;
+
+/// The thrown waves run out.
+fn run_thrown(time: Res<Time>, mut thrown: ResMut<ThrownWaves>, water: Option<Res<WaterData>>, mut materials: ResMut<Assets<WaterMaterial>>) {
+    let Some(water) = water else { return };
+    let Some(shown) = materials.get(&water.material).map(|m| m.extension.sea.thrown[0].w > 0.0) else { return };
+    if thrown.waves.is_empty() && !shown {
+        return;
+    }
+    let dt = time.delta_secs();
+    thrown.waves.retain_mut(|(_, wave, age)| {
+        *age += dt;
+        *age < wave.life
+    });
+    let mut all = [Vec4::ZERO; MAX_THROWN * 2];
+    for (k, (_, wave, age)) in thrown.waves.iter().enumerate() {
+        [all[k * 2], all[k * 2 + 1]] = wave.uniform(*age);
+    }
+    if let Some(mut material) = materials.get_mut(&water.material) {
+        material.extension.sea.thrown = all;
+    }
 }
 
 /// The sea flowing past: drawn as seen from a ship sailing at `velocity` (world units/s, x and z)
@@ -392,6 +507,7 @@ impl Default for SeaUniform {
             ice_state: Vec4::ZERO,
             ice_patch: Vec4::new(0.0, 0.0, 1.0, 0.0),
             drift: Vec4::ZERO,
+            thrown: [Vec4::ZERO; MAX_THROWN * 2],
         }
     }
 }
@@ -479,7 +595,7 @@ fn follow_wind(
         None => {}
     }
 
-    // Rain rings, stretched along the wind (not its gusts: the rings would jerk about).
+    // Rain rings, stretched along the wind.
     let intensity = rain.map_or(0.0, |r| r.intensity.clamp(0.0, 1.0));
     let push = wind.towards() * wind.strength.min(1.5);
     sea.rain = Vec4::new(intensity, push.x, push.y, 0.0);
@@ -521,11 +637,27 @@ mod storm_tests {
 /// How many boats get foam at once (the nearest to the camera).
 pub const MAX_WAKES: usize = 16;
 /// Wake trail points shared by all boats (each boat's trail is a run of consecutive points).
-pub const MAX_TRAIL: usize = 128;
+pub const MAX_TRAIL: usize = 256;
 /// A boat drops a trail point every this many world units.
-const TRAIL_SPACING: f32 = 2.5;
+const TRAIL_SPACING: f32 = 3.0;
 /// Seconds a trail point lasts: the wake's length is this times the boat's speed.
-const TRAIL_LIFE: f32 = 3.5;
+/// (3.5 was too short: "water effects don't stay that much behind", doomhalla 2027-01-01.)
+const TRAIL_LIFE: f32 = 8.0;
+/// A bow wave runs out this far to the side for each unit the boat goes; keep equal to the shader's.
+const BOW_SPREAD: f32 = 0.35;
+/// A boat moved further than this (units) from its last point was put there.
+const TRAIL_JUMP: f32 = 25.0;
+/// Slower, a point this often (s), so it lies as the boat went.
+const TRAIL_EVERY: f32 = 0.35;
+/// A new wake, not joined to the old: nothing laid for so long (s: it had stopped), shoved aside
+/// faster than it sails (units/s), or turned so far between two points (cosine).
+const TRAIL_STOPPED: f32 = 0.8;
+const TRAIL_SHOVED: f32 = 60.0;
+const TRAIL_TURNED: f32 = 0.2;
+/// The bow at the water, of the waterline's half length.
+const BOW_AT: f32 = 0.92;
+/// Nothing in it yet.
+const NO_BOX_YET: (Vec2, Vec2) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
 /// Speed (units/s) at which the wake is at full strength; keep equal to the shader's.
 const WAKE_FULL_SPEED: f32 = 12.0;
 /// The hull at the waterline, as shares of its mesh's half width and half length; keep equal to
@@ -540,14 +672,15 @@ pub struct WakeUniform {
     pub items: [Vec4; MAX_WAKES],
     /// Per boat: hull half length, half width, speed (units/s), 1 for no foam ([`HullFoam`]).
     pub sizes: [Vec4; MAX_WAKES],
-    /// Per boat: its waterline's height at the hull's centre, and how it rises (units per unit)
-    /// along its forward direction and along its side (forward turned left: -fwd.z, fwd.x), from
-    /// its tilt on the waves; -. (The wake source's origin is taken to be at its waterline.)
-    pub levels: [Vec4; MAX_WAKES],
-    pub trail_count: u32,
-    /// Trail points, oldest first per boat: world x, z, age (0 new .. 1 gone), hull half width.
+    /// Per boat: where its trail's seen (least x, z, most x, z), and which points are its (from, to
+    /// before, -, -).
+    pub trail_boxes: [Vec4; MAX_WAKES],
+    pub trail_runs: [UVec4; MAX_WAKES],
+    /// Trail points, oldest first per boat, the last at its bow now: world x, z, age (0 new .. 1
+    /// gone), how far its bow wave's run since the bow was there (units the boat went).
     pub trail: [Vec4; MAX_TRAIL],
-    /// Per trail point: strength (0..1, the boat's speed then), 1 if it starts a boat's trail, -, -.
+    /// Per trail point: the way the boat went there (x, z), strength (0..1, its speed then), 1 if
+    /// it's not joined to the one before.
     pub trail_info: [Vec4; MAX_TRAIL],
     pub splash_count: u32,
     /// Splashes (from [`WaterSplashes`]): world x, z, radius, age (0 new .. 1 gone).
@@ -565,7 +698,7 @@ pub const MAX_POSTS: usize = 96;
 const POSTS_SEEN: f32 = 140.0;
 
 /// Whether the water has foam along the boats' hulls and their wakes (it does by default). Off, it's
-/// still kept off their decks.
+/// still kept off their decks (lid.rs).
 #[derive(Resource)]
 pub struct HullFoam(pub bool);
 
@@ -623,8 +756,8 @@ impl Default for WakeUniform {
             count: 0,
             items: [Vec4::ZERO; MAX_WAKES],
             sizes: [Vec4::ZERO; MAX_WAKES],
-            levels: [Vec4::ZERO; MAX_WAKES],
-            trail_count: 0,
+            trail_boxes: [NO_BOX; MAX_WAKES],
+            trail_runs: [UVec4::ZERO; MAX_WAKES],
             trail: [Vec4::ZERO; MAX_TRAIL],
             trail_info: [Vec4::ZERO; MAX_TRAIL],
             splash_count: 0,
@@ -636,12 +769,28 @@ impl Default for WakeUniform {
     }
 }
 
-/// One point of a boat's wake: where its stern was, when, and how fast it was going (0..1).
+/// One point of a boat's wake: where its middle was, when, how fast it was going
+/// (units/s), and whether it was in the water (else there's no wake there).
 #[derive(Clone, Copy)]
 struct TrailPoint {
     pos: Vec2,
     time: f32,
-    strength: f32,
+    speed: f32,
+    wet: bool,
+    /// Where a new wake starts.
+    cut: bool,
+}
+
+impl TrailPoint {
+    /// How far the bow wave's run out by `now`, that the bow made `bow` units before the middle came
+    /// by (the units the boat went meanwhile).
+    fn gone(&self, now: f32, bow: f32) -> f32 {
+        bow + self.speed.max(1.0) * (now - self.time)
+    }
+
+    fn strength(&self) -> f32 {
+        if self.wet { (self.speed / WAKE_FULL_SPEED).clamp(0.0, 1.0) } else { 0.0 }
+    }
 }
 
 /// Per wake source: last hull centre, heading, smoothed speed, and its trail.
@@ -650,7 +799,102 @@ struct WakeState {
     pos: Vec3,
     dir: Vec2,
     speed: f32,
+    velocity: Vec2,
+    clear: bool,
+    /// Shoved aside since the last point.
+    shoved: bool,
     trail: std::collections::VecDeque<TrailPoint>,
+}
+
+/// A trail's point as it's drawn: where, its age (0 .. 1), how far the bow wave's run out, its
+/// strength, the way the boat went there, and whether a new wake starts at it.
+#[derive(Clone, Copy, Debug)]
+struct Laid {
+    pos: Vec2,
+    age: f32,
+    gone: f32,
+    strength: f32,
+    way: Vec2,
+    cut: bool,
+}
+
+impl WakeState {
+    /// The middle's at `here` now, its hull lying along `axis` (a unit, either way), `dt` on.
+    fn step(&mut self, pos: Vec3, axis: Vec2, flow: Vec2, clear: bool, now: f32, dt: f32) {
+        let moved = (pos - self.pos).xz();
+        self.pos = pos;
+        // (Shoved aside or put elsewhere: that's no sailing.)
+        if moved.length() > TRAIL_SHOVED * dt && moved.length() > 0.5 {
+            self.shoved = true;
+        } else {
+            // Smoothed (~0.5 s), so frame jitter doesn't make the wake flicker.
+            let velocity = moved / dt + flow;
+            self.speed += (velocity.length() - self.speed) * (dt * 2.0).min(1.0);
+            self.velocity += (velocity - self.velocity) * (dt * 4.0).min(1.0);
+        }
+        // Heading: along the hull, the end nearest the last heading; the other once it's going
+        // that way for good. (By each frame's move, one nudged back while stuck had its bow wave
+        // at its stern for that frame.)
+        self.dir = if axis.dot(self.dir) >= 0.0 { axis } else { -axis };
+        if self.velocity.dot(self.dir) < -0.7 * self.velocity.length() && self.velocity.length() > 1.0 {
+            self.dir = -self.dir;
+        }
+        // The trail: a point where its middle is every TRAIL_SPACING while moving (and as it leaves
+        // the water or comes down on it); old points expire.
+        let here = pos.xz();
+        if moved.length() > TRAIL_JUMP {
+            self.trail.clear();
+        }
+        let turned = std::mem::replace(&mut self.clear, clear) != clear;
+        let due = self.trail.back().is_none_or(|p| {
+            let off = p.pos.distance(here);
+            off >= TRAIL_SPACING || (off > 0.1 && turned) || (off > 0.3 && now - p.time > TRAIL_EVERY)
+        });
+        // (Going now, not only its smoothed speed: stopped dead, it lays no more.)
+        let going = (moved / dt + flow).length().min(self.speed) > 0.05 * WAKE_FULL_SPEED;
+        if going && due {
+            let cut = self.shoved || self.trail.back().is_none_or(|p| now - p.time > TRAIL_STOPPED);
+            self.shoved = false;
+            self.trail.push_back(TrailPoint { pos: here, time: now, speed: self.speed, wet: !clear && !turned, cut });
+        }
+        while self.trail.front().is_some_and(|p| now - p.time > TRAIL_LIFE) {
+            self.trail.pop_front();
+        }
+    }
+
+    /// Its points to draw, oldest first, the last two at its middle and its bow (`bow` units ahead)
+    /// now, so the wake reaches it.
+    fn laid(&self, now: f32, bow: f32) -> Vec<Laid> {
+        let Some(last) = self.trail.back() else { return Vec::new() };
+        let middle = self.pos.xz();
+        let strength = if self.clear { 0.0 } else { (self.speed / WAKE_FULL_SPEED).clamp(0.0, 1.0) };
+        let mut points: Vec<Laid> = self
+            .trail
+            .iter()
+            .filter(|p| p.pos.distance(middle) > 0.3)
+            .map(|p| Laid { pos: p.pos, age: ((now - p.time) / TRAIL_LIFE).clamp(0.0, 1.0), gone: p.gone(now, bow), strength: p.strength(), way: self.dir, cut: p.cut })
+            .collect();
+        // (The bow's there `bow / speed` s before the middle: its wave's not run out at all.)
+        let cut = self.shoved || now - last.time > TRAIL_STOPPED;
+        // (Sliding, between where it points and where it goes.)
+        let way = if self.velocity.length() > 2.0 { (self.dir + self.velocity.normalize()).normalize_or(self.dir) } else { self.dir };
+        points.push(Laid { pos: middle, age: 0.0, gone: bow, strength, way, cut });
+        points.push(Laid { pos: middle + self.dir * bow, age: 0.0, gone: 0.0, strength, way: self.dir, cut: false });
+        // The way it went at each: from the point before to the one after, of the same wake.
+        let live = points.len() - 2;
+        for j in 0..live {
+            let from = if points[j].cut || j == 0 { j } else { j - 1 };
+            let to = if points[j + 1].cut { j } else { j + 1 };
+            points[j].way = (points[to].pos - points[from].pos).normalize_or(self.dir);
+        }
+        // (Swung round between two: the stretch would sweep round with it.)
+        for j in 1..=live {
+            if points[j].way.dot(points[j - 1].way) < TRAIL_TURNED {
+                points[j].cut = true;
+            }
+        }
+        points
+    }
 }
 
 #[derive(Default)]
@@ -695,68 +939,39 @@ fn update_wakes(
         if ahead.y < -0.05 && at.y > 0.0 { (at + ahead * (at.y / -ahead.y)).xz() } else { at.xz() }
     });
 
-    // (distance to the camera, entity, item, size, level)
-    let mut boats: Vec<(f32, Entity, Vec4, Vec4, Vec4)> = Vec::new();
+    // (distance to the camera, entity, item, size)
+    let mut boats: Vec<(f32, Entity, Vec4, Vec4)> = Vec::new();
     let mut seen = Vec::new();
     for (entity, transform, aabb, shown, wakes) in &sources {
         // (A boat hidden leaves no foam: one not yet seen had a wake on the empty sea.)
         if shown.is_some_and(|v| !v.get()) {
             continue;
         }
-        let (scale, rotation, origin) = transform.to_scale_rotation_translation();
+        let (scale, rotation, _) = transform.to_scale_rotation_translation();
         // The hull's centre (the model's origin may be anywhere, e.g. at the stern).
         let pos = aabb.map_or(transform.translation(), |a| transform.transform_point(Vec3::from(a.center)));
         // Hull size from the mesh bounds: the longest horizontal axis is its length.
         let (mut half_len, mut half_wid, mut long_axis) = (6.0, 2.0, Vec2::Y);
-        // The rise of the hull's length and width axes (units per unit across the ground): its
-        // pitch and roll on the waves.
-        let (mut long_rise, mut wide_axis, mut wide_rise) = (0.0, Vec2::X, 0.0);
         if let Some(aabb) = aabb {
             let half = Vec3::from(aabb.half_extents) * scale;
-            // (Half its size, the way it points, its rise, its scale.)
-            let mut axes: Vec<(f32, Vec2, f32, f32)> = [(half.x, Vec3::X, scale.x), (half.y, Vec3::Y, scale.y), (half.z, Vec3::Z, scale.z)]
+            // (Half its size, the way it points, its scale.)
+            let mut axes: Vec<(f32, Vec2, f32)> = [(half.x, Vec3::X, scale.x), (half.y, Vec3::Y, scale.y), (half.z, Vec3::Z, scale.z)]
                 .into_iter()
                 .map(|(h, axis, k)| (h, rotation * axis, k))
                 .filter(|(_, dir, _)| dir.xz().length() > 0.7) // horizontal in the world
-                .map(|(h, dir, k)| (h, dir.xz().normalize(), dir.y / dir.xz().length(), k))
+                .map(|(h, dir, k)| (h, dir.xz().normalize(), k))
                 .collect();
             axes.sort_by(|a, b| b.0.total_cmp(&a.0));
             // Its own waterline, if it's told (undoing the shares the shader takes of the bounds).
-            if let Some(&(h, dir, rise, k)) = axes.first() {
-                (half_len, long_axis, long_rise) = (wakes.hull.map_or(h, |w| w.x * k / HULL_LENGTH), dir, rise);
+            if let Some(&(h, dir, k)) = axes.first() {
+                (half_len, long_axis) = (wakes.hull.map_or(h, |w| w.x * k / HULL_LENGTH), dir);
             }
-            if let Some(&(h, dir, rise, k)) = axes.get(1) {
-                (half_wid, wide_axis, wide_rise) = (wakes.hull.map_or(h, |w| w.y * k / HULL_WIDTH), dir, rise);
+            if let Some(&(h, _, k)) = axes.get(1) {
+                half_wid = wakes.hull.map_or(h, |w| w.y * k / HULL_WIDTH);
             }
         }
         let state = history.0.entry(entity).or_insert_with(|| WakeState { pos, dir: long_axis, ..default() });
-        let velocity = (pos - state.pos).xz() / dt + flow;
-        let raw_speed = velocity.length();
-        // Smoothed (~0.5 s), so frame jitter doesn't make the wake flicker.
-        state.speed += (raw_speed - state.speed) * (dt * 2.0).min(1.0);
-        // Heading: along the hull, towards where it's going (when moving), else the end closest to
-        // the last heading. Only travel roughly along the hull counts: a boat rocking on the waves
-        // also moves its centre a little sideways.
-        let travel = if raw_speed > 0.2 { velocity / raw_speed } else { state.dir };
-        state.dir = if long_axis.dot(travel) >= 0.0 { long_axis } else { -long_axis };
-        state.pos = pos;
-
-        // The trail: a point at the stern every TRAIL_SPACING while moving; old points expire.
-        let stern = pos.xz() - state.dir * half_len * 0.8;
-        let strength = (state.speed / WAKE_FULL_SPEED).clamp(0.0, 1.0);
-        if strength > 0.05 && state.trail.back().is_none_or(|p| p.pos.distance(stern) >= TRAIL_SPACING) {
-            state.trail.push_back(TrailPoint { pos: stern, time: now, strength });
-        }
-        while state.trail.front().is_some_and(|p| now - p.time > TRAIL_LIFE) {
-            state.trail.pop_front();
-        }
-
-        // The waterline: through the origin, tilted as the hull is; its height at the centre and
-        // its rise along the heading and along the side the shader uses (wide_axis may point
-        // either way across).
-        let rise_along = |d: Vec2| long_rise * d.dot(long_axis) + wide_rise * d.dot(wide_axis);
-        let fwd = state.dir;
-        let level = Vec4::new(origin.y + rise_along(pos.xz() - origin.xz()), rise_along(fwd), rise_along(Vec2::new(-fwd.y, fwd.x)), 0.0);
+        state.step(pos, long_axis, flow, wakes.clear, now, dt);
 
         seen.push(entity);
         boats.push((
@@ -764,7 +979,6 @@ fn update_wakes(
             entity,
             Vec4::new(pos.x, pos.z, state.dir.x, state.dir.y),
             Vec4::new(half_len, half_wid, state.speed, if foam.0 { 0.0 } else { 1.0 }),
-            level,
         ));
     }
     history.0.retain(|e, _| seen.contains(e));
@@ -772,34 +986,37 @@ fn update_wakes(
 
     let mut uniform = WakeUniform::default();
     let mut n = 0;
-    for (k, (_, entity, item, size, level)) in boats.iter().take(MAX_WAKES).enumerate() {
+    for (k, (_, entity, item, size)) in boats.iter().take(MAX_WAKES).enumerate() {
         uniform.items[k] = *item;
         uniform.sizes[k] = *size;
-        uniform.levels[k] = *level;
         uniform.count = k as u32 + 1;
 
-        // The boat's trail, then a live point at the stern now, so the wake reaches the boat.
+        // The boat's trail.
         let state = &history.0[entity];
-        if state.trail.is_empty() {
+        let points = state.laid(now, size.x * HULL_LENGTH * BOW_AT);
+        if points.is_empty() {
             continue;
         }
-        let stern = Vec2::new(item.x, item.y) - Vec2::new(item.z, item.w) * size.x * 0.8;
-        let head = TrailPoint { pos: stern, time: now, strength: (size.z / WAKE_FULL_SPEED).clamp(0.0, 1.0) };
-        let points: Vec<TrailPoint> = state.trail.iter().copied().chain(std::iter::once(head)).collect();
         // If the list is nearly full, keep this boat's newest points.
         let room = MAX_TRAIL - n;
         if room < 2 {
             break;
         }
-        let half_wid = size.y * HULL_WIDTH; // the hull at the waterline, without the oars
-        for (j, p) in points[points.len().saturating_sub(room)..].iter().enumerate() {
-            let age = ((now - p.time) / TRAIL_LIFE).clamp(0.0, 1.0);
-            uniform.trail[n] = Vec4::new(p.pos.x, p.pos.y, age, half_wid);
-            uniform.trail_info[n] = Vec4::new(p.strength, if j == 0 { 1.0 } else { 0.0 }, 0.0, 0.0);
+        if !foam.0 {
+            continue;
+        }
+        let points = &points[points.len().saturating_sub(room)..];
+        let (first, mut seen) = (n, NO_BOX_YET);
+        for p in points {
+            uniform.trail[n] = Vec4::new(p.pos.x, p.pos.y, p.age, p.gone);
+            uniform.trail_info[n] = Vec4::new(p.way.x, p.way.y, p.strength, if p.cut { 1.0 } else { 0.0 });
+            let reach = Vec2::splat(p.gone * BOW_SPREAD * 1.1 + 4.0);
+            seen = (seen.0.min(p.pos - reach), seen.1.max(p.pos + reach));
             n += 1;
         }
+        uniform.trail_runs[k] = UVec4::new(first as u32, n as u32, 0, 0);
+        uniform.trail_boxes[k] = Vec4::new(seen.0.x, seen.0.y, seen.1.x, seen.1.y);
     }
-    uniform.trail_count = if foam.0 { n as u32 } else { 0 };
 
     // Splashes: age them, drop the finished ones, and show the nearest.
     splashes.0.retain_mut(|s| {
@@ -839,7 +1056,7 @@ fn update_wakes(
         }
     }
     let Some(material) = materials.get(&water.material) else { return };
-    if uniform.count == 0 && material.extension.wakes.count == 0 && material.extension.wakes.trail_count == 0 && uniform.splash_count == 0 && material.extension.wakes.splash_count == 0 && uniform.post_count == 0 && material.extension.wakes.post_count == 0 {
+    if uniform.count == 0 && material.extension.wakes.count == 0 && uniform.splash_count == 0 && material.extension.wakes.splash_count == 0 && uniform.post_count == 0 && material.extension.wakes.post_count == 0 {
         return; // nothing to update (keeps the material from re-uploading every frame)
     }
     if let Some(mut material) = materials.get_mut(&water.material) {
@@ -860,5 +1077,54 @@ impl MaterialExtension for WaterMaterialExtension {
     }
     fn deferred_fragment_shader() -> ShaderRef {
         WATER_SHADER.into()
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// Sails through `legs` (for so long, so fast (units/s), its hull this way): no joined stretch to be seen of
+    /// its wake, on any frame, has its bow wave leap sideways or its way swing round.
+    fn joined_up(legs: &[(f32, f32, f32)]) -> WakeState {
+        let (mut state, mut pos, mut now) = (WakeState { dir: Vec2::X, ..default() }, Vec3::ZERO, 0.0);
+        for &(secs, speed, yaw) in legs {
+            let way = Vec2::from_angle(yaw);
+            for _ in 0..(secs / DT) as usize {
+                now += DT;
+                pos += (way * speed * DT).extend(0.0).xzy();
+                state.step(pos, way, Vec2::ZERO, false, now, DT);
+                for pair in state.laid(now, 6.0).windows(2).filter(|p| !p[1].cut && p.iter().all(|l| l.strength * (1.0 - l.age) > 0.3)) {
+                    assert!(pair[0].way.dot(pair[1].way) >= TRAIL_TURNED - 1e-3, "swings round at {now:.2}: {pair:?}");
+                    assert!((pair[0].gone - pair[1].gone).abs() < 22.0, "leaps at {now:.2}: {pair:?}");
+                }
+            }
+        }
+        state
+    }
+
+    /// Stopped a while, swung about and off again (a fleet's ship finding its way): a new wake, the
+    /// old one left as it was. (They were joined, and the V swept round: bug report 20270101-213214.)
+    #[test]
+    fn a_wake_after_a_stop_is_a_new_one() {
+        let state = joined_up(&[(4.0, 15.0, 0.0), (2.5, 0.0, 0.0), (1.0, 0.0, 2.8), (2.0, 12.0, 2.8)]);
+        assert_eq!(state.trail.iter().skip(1).filter(|p| p.cut).count(), 1);
+        // Sailing on, all of a piece.
+        let state = joined_up(&[(6.0, 15.0, 0.0), (3.0, 15.0, 0.4)]);
+        assert!(state.trail.iter().skip(1).all(|p| !p.cut));
+    }
+
+    /// Nudged back for a frame now and then while stuck, its bow's still its bow.
+    #[test]
+    fn a_nudge_back_doesnt_turn_the_bow() {
+        let mut state = WakeState { dir: Vec2::X, ..default() };
+        for i in 0..240 {
+            let x = if i % 7 == 0 { -0.06 } else { 0.01 };
+            let pos = state.pos + Vec3::X * x;
+            state.step(pos, Vec2::X, Vec2::ZERO, false, i as f32 * DT, DT);
+            assert_eq!(state.dir, Vec2::X);
+        }
     }
 }

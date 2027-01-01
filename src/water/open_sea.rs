@@ -66,6 +66,11 @@ pub struct OpenSeaField {
 impl OpenSeaField {
     /// Distance (world units) from a world XZ point to the nearest land, bilinearly filtered like
     /// the shader's sample. Outside the field: as far as the field goes.
+    pub fn mean_depth(&self, p: Vec2) -> f32 {
+        self.sample(&self.mean_depth, p) * DEPTH_UNIT
+    }
+
+    /// Distance to land (world units).
     pub fn distance(&self, p: Vec2) -> f32 {
         self.sample(&self.dist, p) * DIST_UNIT
     }

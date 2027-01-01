@@ -111,6 +111,12 @@ const ICE_EDGE: f32 = 0.05;
 const ICE_RAGGED: f32 = 0.08;
 const ICE_RAGGED_SCALE: f32 = 0.05;
 
+/// Thrown waves: a trough either side of the crest. They come right in to the shore, this much of them,
+/// full this far off it (units), and up it, not on over the land (the sea's mean depth, to full). As water.wesl's.
+const THROWN_TROUGH: f32 = 1.5;
+const THROWN_SHORE: (f32, f32) = (0.65, 14.0);
+const THROWN_INLAND: f32 = 0.15;
+
 impl Sea<'_> {
     /// water.wesl's openness: 0 at the coast and over shallows .. 1 out at open sea (and 0 under
     /// ice).
@@ -197,6 +203,26 @@ impl Sea<'_> {
         offset
     }
 
+    /// How high the thrown waves ([`super::ThrownWaves`]) stand at `xz` (water.wesl's thrown_waves).
+    pub fn thrown(&self, xz: Vec2) -> f32 {
+        if self.uniform.thrown[0].w <= 0.0 {
+            return 0.0;
+        }
+        let mut high = 0.0;
+        for pair in self.uniform.thrown.chunks_exact(2).take_while(|p| p[0].w > 0.0) {
+            let (a, b) = (pair[0], pair[1]);
+            let to = xz - a.xy();
+            let d = to.length();
+            let x = (d - a.z) / b.w;
+            if x.abs() < 2.5 {
+                let side = super::thrown_side(b.z, to.dot(b.xy()) / d.max(0.01));
+                high += a.w * side * (-x * x).exp() * (THROWN_TROUGH * x).cos();
+            }
+        }
+        let near = smoothstep(0.0, THROWN_SHORE.1, self.field.distance(xz));
+        high * (THROWN_SHORE.0 + (1.0 - THROWN_SHORE.0) * near) * smoothstep(0.0, THROWN_INLAND, self.field.mean_depth(xz))
+    }
+
     /// Height of the surface (above the water level) at world `xz`. The waves also move the
     /// surface sideways, so this finds the resting point that ends up at `xz` first.
     pub fn height(&self, xz: Vec2, time: f32) -> f32 {
@@ -205,7 +231,7 @@ impl Sea<'_> {
             let d = self.displacement(rest, time);
             rest = xz - Vec2::new(d.x, d.z);
         }
-        self.displacement(rest, time).y
+        self.displacement(rest, time).y + self.thrown(xz)
     }
 }
 
@@ -221,6 +247,22 @@ mod tests {
             assert!((0.0..=1.0).contains(&n));
             assert!((hash_noise(p + Vec2::splat(1e-3)) - n).abs() < 0.01);
         }
+    }
+
+    /// A wave thrown one way: a crest out that way, nothing behind, nor inland.
+    #[test]
+    fn a_thrown_wave_goes_its_way() {
+        let field = |dist, deep| OpenSeaField { min: Vec2::ZERO, texel: 8.0, width: 1, height: 1, dist: vec![dist], depth: vec![deep], mean_depth: vec![deep] };
+        let mut thrown = SeaUniform::default().thrown;
+        (thrown[0], thrown[1]) = (Vec4::new(0.0, 0.0, 10.0, 0.8), Vec4::new(1.0, 0.0, 0.5, 2.5));
+        let uniform = SeaUniform { enabled: 1.0, thrown, ..default() };
+        let (out, shore, inland) = (field(255, 255), field(0, 20), field(0, 0));
+        let sea = Sea { field: &out, uniform: &uniform };
+        assert!((sea.thrown(Vec2::new(10.0, 0.0)) - 0.8).abs() < 0.01);
+        assert!(sea.thrown(Vec2::new(-10.0, 0.0)) == 0.0 && sea.thrown(Vec2::new(25.0, 0.0)) == 0.0);
+        assert!(sea.thrown(Vec2::new(12.9, 0.0)) < 0.1);
+        let at = |field| Sea { field, uniform: &uniform }.thrown(Vec2::new(10.0, 0.0));
+        assert!((0.4..0.7).contains(&at(&shore)) && at(&inland) == 0.0);
     }
 
     #[test]

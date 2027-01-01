@@ -66,18 +66,27 @@ pub struct Wakes {
     /// Half the hull's length and half its breadth at the waterline (the model's units), when
     /// known: else guessed from the mesh's bounds, which a yard wider than the hull, or oars, spoil.
     pub hull: Option<Vec2>,
+    /// Clear of the water now (leaping off a wave): it leaves no wake there.
+    pub clear: bool,
+    /// Her lid (lid.rs) no higher than this over her waterline (the model's units): for a deck
+    /// fought on, where a mark at the men's feet mustn't be under it.
+    pub lid: Option<f32>,
 }
 impl Wakes {
     pub fn new() -> Self {
         Wakes {
             entities: Vec::new(),
             hull: None,
+            clear: false,
+            lid: None,
         }
     }
     pub fn of_hull(hull: Vec2) -> Self {
         Wakes {
             entities: Vec::new(),
             hull: Some(hull),
+            clear: false,
+            lid: None,
         }
     }
     pub fn add(&mut self, entity: Entity) {

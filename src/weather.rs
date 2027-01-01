@@ -1,5 +1,5 @@
 //! Weather: the wind and the rain. The wind: a direction and a strength that drift between random targets,
-//! with gusts on top. The sea follows it (water/mod.rs `follow_wind`: wave height from the
+//! The sea follows it (water/mod.rs `follow_wind`: wave height from the
 //! strength, the swell turning towards its direction) and gameplay reads it (boats sail faster
 //! with it behind them).
 //!
@@ -36,16 +36,16 @@ pub struct Wind {
     /// Where the wind blows *towards*, radians in the XZ plane: (cos, sin) is its (x, z)
     /// direction. The swell rolls the same way.
     pub direction: f32,
-    /// Sustained strength: 0 calm .. 1 gale (storms may go above 1).
+    /// Strength: 0 calm .. 1 a storm (and above).
     pub strength: f32,
-    /// Current gust, added to the strength (-0.3..0.3 of it): for things that feel the wind
-    /// moment to moment (sails), not for the sea.
-    pub gust: f32,
+    /// So much more of it for a while, for sails and what it's blown by, not for the sea (the
+    /// game's gales set it; 0: none).
+    pub gale: f32,
 }
 
 impl Default for Wind {
     fn default() -> Self {
-        Self { direction: 0.35, strength: 0.5, gust: 0.0 }
+        Self { direction: 0.35, strength: 0.5, gale: 0.0 }
     }
 }
 
@@ -55,14 +55,14 @@ impl Wind {
         Vec2::new(self.direction.cos(), self.direction.sin())
     }
 
-    /// Strength including the current gust.
-    pub fn gusting(&self) -> f32 {
-        (self.strength * (1.0 + self.gust)).max(0.0)
+    /// How hard it blows now, a gale and all.
+    pub fn blowing(&self) -> f32 {
+        self.strength + self.gale
     }
 
     /// A name for the strength (roughly the Beaufort scale's).
     pub fn describe(&self) -> &'static str {
-        match self.strength {
+        match self.blowing() {
             s if s < 0.08 => "Calm",
             s if s < 0.25 => "Light breeze",
             s if s < 0.45 => "Moderate breeze",
@@ -87,9 +87,6 @@ pub struct WindDriver {
     /// How fast the wind follows its targets: strength per second, radians per second.
     pub strength_rate: f32,
     pub turn_rate: f32,
-    /// How strong the gusts are (fraction of the strength) and how often they come (per second).
-    pub gustiness: f32,
-    pub gust_frequency: f32,
     pub target_direction: f32,
     pub target_strength: f32,
     /// Seconds until the next target.
@@ -104,8 +101,6 @@ impl Default for WindDriver {
             change_every: (60.0, 180.0),
             strength_rate: 0.01,
             turn_rate: 0.012,
-            gustiness: 0.25,
-            gust_frequency: 0.15,
             target_direction: 0.35,
             target_strength: 0.5,
             timer: 90.0,
@@ -144,10 +139,6 @@ fn drive_wind(time: Res<Time>, mut wind: ResMut<Wind>, mut driver: ResMut<WindDr
     wind.strength += ds.clamp(-driver.strength_rate * dt, driver.strength_rate * dt);
     let turn = angle_between(wind.direction, driver.target_direction);
     wind.direction = (wind.direction + turn.clamp(-driver.turn_rate * dt, driver.turn_rate * dt)).rem_euclid(std::f32::consts::TAU);
-
-    // Gusts: two slow sines at unrelated frequencies, so they don't repeat visibly.
-    let t = time.elapsed_secs() * driver.gust_frequency * std::f32::consts::TAU;
-    wind.gust = driver.gustiness * (0.6 * t.sin() + 0.4 * (t * 2.37 + 1.3).sin()).clamp(-1.0, 1.0);
 }
 
 #[cfg(test)]
