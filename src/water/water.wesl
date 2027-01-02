@@ -503,7 +503,7 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
         world = vec4(world.xyz + offset, 1.0);
         normal = wave.normal;
     }
-    world.y += thrown_waves(world.xz).z;
+    world.y += thrown_waves(world.xz).z + bow_lift(world.xz);
     out.world_position = world;
     out.world_normal = normal;
     out.position = position_world_to_clip(world.xyz);
@@ -550,6 +550,10 @@ const SHALLOW_ALPHA: f32 = 0.45;
 /// Over this last bit of thickness the water fades out completely, so the line where the flat
 /// water cuts the terrain's triangles becomes a soft edge instead of a jagged one.
 const SHORE_FADE: f32 = 0.3;
+/// On a steep bank the water's as clear as it's really deep there down to this (units), so near the
+/// land (all, none).
+const BANK_DEEP: f32 = 0.9;
+const BANK_OFF: vec2<f32> = vec2<f32>(8.0, 16.0);
 /// How strong the foam gets (0..1).
 const FOAM_STRENGTH: f32 = 0.45;
 const DEEP_ALPHA: f32 = 0.97;
@@ -715,14 +719,70 @@ fn thrown_waves(q: vec2<f32>) -> vec4<f32> {
     return sum * mix(THROWN_SHORE.x, 1.0, near) * smoothstep(0.0, THROWN_INLAND, sea_mean_depth(q));
 }
 
-/// The waves a hull leaves: from her bow out to each side, in a V behind it (Kelvin's, 19.5 degrees):
-/// so far out for each unit she's gone on...
-const BOW_SPREAD: f32 = 0.35;
+/// The waves a hull leaves: from her bow out to each side, in a V behind it: so far out for each unit
+/// she's gone on, slowing so much over their life (as straight and as fast all along, they ran off
+/// sideways like drawn lines: doomhalla bug report 20270102-085959)...
+const BOW_SPREAD: f32 = 0.3;
+const BOW_SLOWS: f32 = 1.8;
 /// ... so steep, a crest every so many units.
 const BOW_STEEP: f32 = 0.36;
 const BOW_CREST: f32 = 1.5;
 /// ... its foam gone by about so many of her half lengths on.
 const BOW_BREAKS: f32 = 2.2;
+
+/// How high the bow waves lift the water by the land (units), how wide (units), and how near it
+/// (the full lift, none). Out at sea they only tilt it.
+const BOW_LIFTS: f32 = 0.65;
+const BOW_LIFT_WIDE: f32 = 2.6;
+const BOW_LIFT_SHORE: vec2<f32> = vec2<f32>(6.0, 16.0);
+
+/// How far out to the side a bow wave has run, `gone` units and `age` (0..1) on.
+fn run_out(gone: f32, age: f32) -> f32 {
+    let x = max(age, 0.001) * BOW_SLOWS;
+    return 0.15 + gone * BOW_SPREAD * (1.0 - exp(-x)) / x;
+}
+
+/// How much the boats' bow waves lift the water at `q` by the land, so it runs up the shore as they
+/// come in (doomhalla bug report 20270102-090425). Over the trails as `trails`.
+fn bow_lift(q: vec2<f32>) -> f32 {
+    if sea.enabled < 0.5 {
+        return 0.0;
+    }
+    let near = 1.0 - smoothstep(BOW_LIFT_SHORE.x, BOW_LIFT_SHORE.y, sea_field(q).x);
+    if near <= 0.0 {
+        return 0.0;
+    }
+    var lift = 0.0;
+    for (var i = 0u; i < min(wakes.count, 16u); i++) {
+        let seen = wakes.trail_boxes[i];
+        if any(q < seen.xy) || any(q > seen.zw) {
+            continue;
+        }
+        for (var j = wakes.trail_runs[i].x + 1u; j < min(wakes.trail_runs[i].y, 256u); j++) {
+            let a = wakes.trail[j - 1u];
+            let b = wakes.trail[j];
+            let ia = wakes.trail_info[j - 1u];
+            let ib = wakes.trail_info[j];
+            if ib.w > 0.5 {
+                continue;
+            }
+            let da = dot(q - a.xy, ia.xy);
+            let db = dot(q - b.xy, ib.xy);
+            if da < 0.0 || db >= 0.0 {
+                continue;
+            }
+            let t = da / max(da - db, 1e-4);
+            let way = normalize(mix(ia.xy, ib.xy, t));
+            let across = dot(q - mix(a.xy, b.xy, t), vec2(-way.y, way.x));
+            let age = mix(a.z, b.z, t);
+            let gone = mix(a.w, b.w, t);
+            let x = (abs(across) - run_out(gone, age)) / BOW_LIFT_WIDE;
+            lift = max(lift, mix(ia.z, ib.z, t) * smoothstep(3.0, 10.0, gone) * sqrt(1.0 - age) * exp(-x * x));
+        }
+    }
+    // (Not on over the land, where that's low.)
+    return lift * BOW_LIFTS * near * smoothstep(0.0, 0.05, sea_mean_depth(q));
+}
 
 /// What the boats' ways through the water have left at a spot: the tilt of the surface, how thick
 /// the foam is churned up (behind the stern; along the bow waves).
@@ -771,13 +831,18 @@ fn trails(q: vec2<f32>) -> Wake {
             let gone = mix(a.w, b.w, t);
             let life = 1.0 - age;
             // The bow waves: two or three crests, the outer the steepest, wider as they run out.
-            let out = abs(across) - 0.15 - gone * BOW_SPREAD;
-            let wide = 0.5 + gone * 0.05;
+            // (Uneven, as the water they run through is: here stronger, there nearly gone.)
+            let uneven = (value_noise(q * 0.16) - 0.5) * min(gone * 0.1, 3.2);
+            let held = mix(mix(0.6, 0.1, min(age * 3.0, 1.0)), 1.1, smoothstep(0.3, 0.7, value_noise(q * 0.24 + vec2(5.3, 1.7))));
+            let out = abs(across) - run_out(gone, age) + uneven;
+            // (Fewer and longer as they age, not a comb of lines.)
+            let wide = 0.5 + min(gone, 45.0) * 0.04;
+            let crest = BOW_CREST * (1.0 + 1.3 * age);
             let x = out / wide;
             if x < 3.0 && x > -3.0 {
                 let starts = smoothstep(0.0, 1.0, gone);
                 let outward = normalize(vec2(-way.y, way.x) * sign(across) + way * BOW_SPREAD);
-                wake.tilt += outward * sin(out * TAU / BOW_CREST) * exp(-x * x * 0.5) * starts * life * sqrt(life) * strength * BOW_STEEP;
+                wake.tilt += outward * sin(out * TAU / crest) * exp(-x * x * 0.5) * starts * life * sqrt(life) * strength * held * BOW_STEEP;
                 // (A curl of foam on the first.)
                 let y = out / (0.22 + min(gone, 20.0) * 0.045);
                 // (It breaks by her bow only; further out the wave runs on without it: foam all the
@@ -820,6 +885,25 @@ fn fragment(
     var bed_deep = 0.0;
     if sea.enabled > 0.5 {
         bed_deep = smoothstep(BED_CLEAR_DEPTH, BED_DEEP_DEPTH, sea_mean_depth(in.world_position.xz));
+    }
+    // The height (world y) of what's behind this pixel (thickness is along the view's depth).
+    let ray = normalize(in.world_position.xyz - view.world_position);
+    let behind_y = in.world_position.y + ray.y * thickness / max(dot(ray, -view.world_from_view[2].xyz), 0.1);
+    // Right around boats (0..1): a hull in the water isn't a shore.
+    var near_boat = 0.0;
+    for (var i = 0u; i < min(wakes.count, 16u); i++) {
+        let fwd = normalize(wakes.items[i].zw);
+        let d = in.world_position.xz - wakes.items[i].xy;
+        let size = wakes.sizes[i];
+        let past = max(abs(dot(d, fwd)) - max(size.x, 0.5) * HULL_LENGTH * 0.8, 0.0);
+        let off = length(vec2(past, dot(d, vec2(-fwd.y, fwd.x)))) - max(size.y * HULL_WIDTH, 0.3);
+        near_boat = max(near_boat, (1.0 - size.w) * (1.0 - smoothstep(0.3, 2.0, off)));
+    }
+    // (By the land the ground itself may rise steeply out of a deep bed: as deep as the bed all the
+    // way in, the water ended on it in a hard dark line, doomhalla bug report 20270102-084748.)
+    if bed_deep > 0.0 {
+        let by_shore = (1.0 - smoothstep(BANK_OFF.x, BANK_OFF.y, sea_field(in.world_position.xz).x)) * (1.0 - near_boat);
+        bed_deep *= mix(1.0, smoothstep(0.0, BANK_DEEP, in.world_position.y - behind_y), by_shore);
     }
     let deep = max(smoothstep(0.0, DEEP_THICKNESS, thickness), bed_deep);
     // Out at sea the waves carry the look: a per-pixel wave normal (lighting and the faces
@@ -895,9 +979,6 @@ fn fragment(
     let shine = SKY_COLOR * sky_seen * RIPPLE_SKY + vec3(1.0, 0.95, 0.85) * glitter;
     let shade = clamp(1.0 + lit * RIPPLE_SHADE, 0.45, 1.9) * mix(0.9, 1.12, ruffled);
     var color = water_color * shade + shine;
-    // The height (world y) of what's behind this pixel (thickness is along the view's depth).
-    let ray = normalize(in.world_position.xyz - view.world_position);
-    let behind_y = in.world_position.y + ray.y * thickness / max(dot(ray, -view.world_from_view[2].xyz), 0.1);
     // (Where the bed's deep, what's under the surface goes out of sight little by little as it goes
     // down: at one share at any depth, a whale diving was seen till it went into the bed, and gone at
     // once, doomhalla bug report 20261231-102845.)
@@ -987,18 +1068,9 @@ fn fragment(
         }
     }
 
-    // Shore foam is turned off right around boats: their bow and stern rise through the surface,
-    // which would otherwise make solid shore foam at the tips.
+    // (Shore foam is turned off right around boats, near_boat: their bow and stern rise through the
+    // surface, which would otherwise make solid shore foam at the tips.)
     var boat_total = 0.0;
-    var near_boat = 0.0;
-    for (var i = 0u; i < min(wakes.count, 16u); i++) {
-        let fwd = normalize(wakes.items[i].zw);
-        let d = q - wakes.items[i].xy;
-        let size = wakes.sizes[i];
-        let past = max(abs(dot(d, fwd)) - max(size.x, 0.5) * HULL_LENGTH * 0.8, 0.0);
-        let off = length(vec2(past, dot(d, vec2(-fwd.y, fwd.x)))) - max(size.y * HULL_WIDTH, 0.3);
-        near_boat = max(near_boat, (1.0 - size.w) * (1.0 - smoothstep(0.3, 2.0, off)));
-    }
 
     // Wakes: the foam along the boats' paths (trails).
     // (And on the crests of the waves they throw up.)

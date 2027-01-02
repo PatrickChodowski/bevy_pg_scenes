@@ -643,8 +643,9 @@ const TRAIL_SPACING: f32 = 3.0;
 /// Seconds a trail point lasts: the wake's length is this times the boat's speed.
 /// (3.5 was too short: "water effects don't stay that much behind", doomhalla 2027-01-01.)
 const TRAIL_LIFE: f32 = 8.0;
-/// A bow wave runs out this far to the side for each unit the boat goes; keep equal to the shader's.
-const BOW_SPREAD: f32 = 0.35;
+/// A bow wave runs out this far to the side for each unit the boat goes, at the most (it slows with
+/// its age); keep equal to the shader's.
+const BOW_SPREAD: f32 = 0.3;
 /// A boat moved further than this (units) from its last point was put there.
 const TRAIL_JUMP: f32 = 25.0;
 /// Slower, a point this often (s), so it lies as the boat went.
